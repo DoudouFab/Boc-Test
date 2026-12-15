@@ -3715,9 +3715,11 @@ export const ProjectControlerWorkspaceView: React.FC<ProjectControlerWorkspaceVi
         ];
         const REMBLAIS_OPTIONS = [
           'Terrain Naturel',
-          'Terre chaulée',
-          'Apport inerte (0/32 / Empierrement)',
+          'Empierrement 0/32',
+          'Sable-ciment',
           'Béton maigre',
+          'Terre chaulée',
+          'Apport extérieur',
         ];
         const D9000_FORM_OPTIONS = ['', ...TYPES_TERRES_D9000, 'Bitumineux / Fraisats'];
 
@@ -4432,6 +4434,9 @@ export const ProjectControlerWorkspaceView: React.FC<ProjectControlerWorkspaceVi
                       {REMBLAIS_OPTIONS.map((r) => (
                         <option key={r} value={r}>{r}</option>
                       ))}
+                      {formWithRef.remblaiType && !REMBLAIS_OPTIONS.includes(formWithRef.remblaiType) && (
+                        <option value={formWithRef.remblaiType}>{formWithRef.remblaiType}</option>
+                      )}
                     </select>
                   </div>
                   <div>
@@ -8451,6 +8456,30 @@ export const ProjectControlerWorkspaceView: React.FC<ProjectControlerWorkspaceVi
                   />
                 </div>
               </div>
+              {showPosteModal.kind === 'avenant' && (
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-1">Catégorie (Avenant / PC)</label>
+                  <select
+                    value={posteForm.type || 'AV1 - Avenant 1'}
+                    onChange={(e) => setPosteForm({ ...posteForm, type: e.target.value })}
+                    className="w-full px-2.5 py-1.5 rounded border border-slate-200 bg-white"
+                  >
+                    <option value="AV1 - Avenant 1">AV1 — Avenant 1</option>
+                    <option value="AV2 - Avenant 2">AV2 — Avenant 2</option>
+                    <option value="AV3 - Avenant 3">AV3 — Avenant 3</option>
+                    <option value="PC - Prix Convenu">PC — Prix Convenu</option>
+                    {posteForm.type &&
+                      ![
+                        'AV1 - Avenant 1',
+                        'AV2 - Avenant 2',
+                        'AV3 - Avenant 3',
+                        'PC - Prix Convenu',
+                      ].includes(posteForm.type) && (
+                        <option value={posteForm.type}>{posteForm.type}</option>
+                      )}
+                  </select>
+                </div>
+              )}
               <div>
                 <label className="block font-semibold text-slate-600 mb-1">Description *</label>
                 <textarea
@@ -8608,11 +8637,21 @@ export const ProjectControlerWorkspaceView: React.FC<ProjectControlerWorkspaceVi
                     className="w-full px-2.5 py-1.5 rounded border border-slate-200"
                   >
                     <option value="BA">Béton Armé (BA)</option>
+                    <option value="BNA">Béton Non Armé (BNA)</option>
                     <option value="B">Béton (B)</option>
+                    <option value="Fonte">Fonte</option>
+                    <option value="FT">Fonte (FT)</option>
                     <option value="PVC">PVC</option>
                     <option value="PP">Polypropylène (PP)</option>
-                    <option value="GR">Grès</option>
-                    <option value="FT">Fonte</option>
+                    <option value="PEHD">PEHD</option>
+                    <option value="Grès">Grès</option>
+                    <option value="GR">Grès (GR)</option>
+                    {tronconDraft.natureTuyau &&
+                      !['BA', 'BNA', 'B', 'Fonte', 'FT', 'PVC', 'PP', 'PEHD', 'Grès', 'GR'].includes(
+                        tronconDraft.natureTuyau
+                      ) && (
+                        <option value={tronconDraft.natureTuyau}>{tronconDraft.natureTuyau}</option>
+                      )}
                   </select>
                 </div>
                 <div>
@@ -8661,9 +8700,22 @@ export const ProjectControlerWorkspaceView: React.FC<ProjectControlerWorkspaceVi
                     className="w-full px-2.5 py-1.5 rounded border border-slate-200"
                   >
                     <option value="Terrain Naturel">Terrain Naturel</option>
-                    <option value="Terre chaulée">Terre chaulée</option>
-                    <option value="Apport inerte (0/32 / Empierrement)">Apport inerte (0/32)</option>
+                    <option value="Empierrement 0/32">Empierrement 0/32</option>
+                    <option value="Sable-ciment">Sable-ciment</option>
                     <option value="Béton maigre">Béton maigre</option>
+                    <option value="Terre chaulée">Terre chaulée</option>
+                    <option value="Apport extérieur">Apport extérieur</option>
+                    {tronconDraft.remblaiType &&
+                      ![
+                        'Terrain Naturel',
+                        'Empierrement 0/32',
+                        'Sable-ciment',
+                        'Béton maigre',
+                        'Terre chaulée',
+                        'Apport extérieur',
+                      ].includes(tronconDraft.remblaiType) && (
+                        <option value={tronconDraft.remblaiType}>{tronconDraft.remblaiType}</option>
+                      )}
                   </select>
                 </div>
                 <div>
@@ -8795,6 +8847,12 @@ export const ProjectControlerWorkspaceView: React.FC<ProjectControlerWorkspaceVi
                           {tp}
                         </option>
                       ))}
+                      <option value="Bitumineux / Fraisats">Bitumineux / Fraisats</option>
+                      {tronconDraft.d9000Type &&
+                        !(TYPES_TERRES_D9000 as readonly string[]).includes(tronconDraft.d9000Type) &&
+                        tronconDraft.d9000Type !== 'Bitumineux / Fraisats' && (
+                          <option value={tronconDraft.d9000Type}>{tronconDraft.d9000Type}</option>
+                        )}
                     </select>
                   </div>
                 </div>

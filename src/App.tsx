@@ -184,22 +184,168 @@ const dedupeDocId = (
   return candidate;
 };
 
+const ALLOWED_PC_BUDGET_KEYS = new Set([
+  'ownerUid',
+  'projectId',
+  'kind',
+  'poste',
+  'libelle',
+  'unite',
+  'qtePrevue',
+  'pu',
+  'qteRealisee',
+  'sortOrder',
+  'ref',
+  'code',
+  'remarques',
+  'avenantType',
+  'createdAt',
+  'updatedAt',
+]);
+
+const ALLOWED_PC_TRONCON_KEYS = new Set([
+  'ownerUid',
+  'projectId',
+  'ref',
+  'ordreEncodage',
+  'de',
+  'a',
+  'long',
+  'p_amo',
+  'p_ava',
+  'sf',
+  'fond',
+  'rev',
+  'epExist',
+  'natureTuyau',
+  'dn',
+  'diamExt',
+  'milieu',
+  'remblaiType',
+  'chauxPourcent',
+  'd9000Type',
+  'fait',
+  'lt_force',
+  'insp_porter',
+  'insp_qte',
+  'cet_porter',
+  'cet_qte',
+  'cet_porteeA',
+  'hasRocheux',
+  'rocheuxL',
+  'rocheuxP',
+  'hasCompact',
+  'compactL',
+  'compactP',
+  'hasRemplacement',
+  'remplacementL',
+  'remplacementP',
+  'hasBlindage',
+  'blindageL',
+  'blindageP',
+  'avecEnrobage',
+  'cvAmoDint',
+  'cvAmoH',
+  'cvAvaDint',
+  'cvAvaH',
+  'createdAt',
+  'updatedAt',
+]);
+
+const ALLOWED_PC_CARNET_KEYS = new Set([
+  'ownerUid',
+  'projectId',
+  'stateType',
+  'key',
+  'posteId',
+  'libelle',
+  'unite',
+  'formuleTxt',
+  'quantite',
+  'qteSnapshot',
+  'valNum',
+  'valNum2',
+  'porteeA',
+  'coche',
+  'deverrouille',
+  'ignored',
+  'posteIdSnapshot',
+  'annotation',
+  'formuleSupplement',
+  'textValue',
+  'layerKey',
+  'lExpr',
+  'wExpr',
+  'eExpr',
+  'l',
+  'w',
+  'e',
+  'sortOrder',
+  'createdAt',
+  'updatedAt',
+]);
+
+const ALLOWED_PC_EA_KEYS = new Set([
+  'ownerUid',
+  'projectId',
+  'numero',
+  'indice',
+  'date',
+  'montant',
+  'statut',
+  'note',
+  'createdAt',
+  'updatedAt',
+]);
+
+const ALLOWED_PC_DELAY_KEYS = new Set([
+  'ownerUid',
+  'projectId',
+  'kind',
+  'startDate',
+  'endDate',
+  'durationDays',
+  'unite',
+  'motif',
+  'observation',
+  'createdAt',
+  'updatedAt',
+]);
+
+const isExistingDocUpdateCompatible = (
+  data: Record<string, unknown> | undefined,
+  uid: string,
+  projectId: string,
+  allowedKeys: Set<string>
+): boolean => {
+  if (!data) return false;
+  if (data.ownerUid !== uid || data.projectId !== projectId) return false;
+  if (!data.createdAt) return false;
+  return Object.keys(data).every((k) => allowedKeys.has(k));
+};
+
 const commitSplitBatchActions = async (
   updateOps: Array<(b: ReturnType<typeof writeBatch>) => void>,
-  createOps: Array<(b: ReturnType<typeof writeBatch>) => void>
+  createOps: Array<(b: ReturnType<typeof writeBatch>) => void>,
+  preDeleteOps: Array<(b: ReturnType<typeof writeBatch>) => void> = []
 ) => {
+  for (let i = 0; i < preDeleteOps.length; i += 400) {
+    const b = writeBatch(db);
+    preDeleteOps.slice(i, i + 400).forEach((fn) => fn(b));
+    await b.commit();
+  }
   for (let i = 0; i < updateOps.length; i += 400) {
     const b = writeBatch(db);
     updateOps.slice(i, i + 400).forEach((fn) => fn(b));
     await b.commit();
   }
   const createChunks: Array<Array<(b: ReturnType<typeof writeBatch>) => void>> = [];
-  for (let i = 0; i < createOps.length; i += 5) {
-    createChunks.push(createOps.slice(i, i + 5));
+  for (let i = 0; i < createOps.length; i += 3) {
+    createChunks.push(createOps.slice(i, i + 3));
   }
-  for (let i = 0; i < createChunks.length; i += 6) {
+  for (let i = 0; i < createChunks.length; i += 4) {
     await Promise.all(
-      createChunks.slice(i, i + 6).map((chunk) => {
+      createChunks.slice(i, i + 4).map((chunk) => {
         const b = writeBatch(db);
         chunk.forEach((fn) => fn(b));
         return b.commit();
@@ -1983,41 +2129,56 @@ export default function App() {
           where('ownerUid', '==', uid)
         )
       );
-      const existingIds = new Set(
-        liveSnap.docs
-          .filter((d) => d.data().projectId === projectId)
-          .map((d) => d.id)
-      );
+      const existingById = new Map<string, Record<string, unknown>>();
+      const projectExistingIds = new Set<string>();
+      liveSnap.docs.forEach((d) => {
+        const data = d.data() as Record<string, unknown>;
+        existingById.set(d.id, data);
+        if (data.projectId === projectId) projectExistingIds.add(d.id);
+      });
       const usedLineIds = new Set<string>();
       const normalizedLines = lines.map((l, idx) => ({
         ...l,
         id: dedupeDocId(usedLineIds, l.id || `pcline-${projectId}-${idx}`, 'pcline'),
       }));
       const newIds = new Set(normalizedLines.map((l) => l.id));
+      const preDeleteOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
       const updateOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
       const createOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
       normalizedLines.forEach((l, idx) => {
         const ref = doc(db, 'controllers', uid, 'pcBudgetLines', l.id);
-        const safePoste = (l.poste || '').trim().slice(0, 40) || 'P';
-        const safeLibelle = (l.libelle || safePoste).trim().slice(0, 300) || safePoste;
+        const safePoste = sliceCodepoints((l.poste || '').trim(), 40) || 'P';
+        const safeLibelle =
+          sliceCodepoints((l.libelle || safePoste).trim(), 300) || safePoste;
         const common = {
           kind: (l.kind === 'avenant' ? 'avenant' : '3p') as PcBudgetKind,
           poste: safePoste,
           libelle: safeLibelle,
-          unite: (l.unite || 'u').slice(0, 24),
-          qtePrevue: Math.max(0, finiteNum(l.qtePrevue, 0)),
-          pu: Math.max(0, finiteNum(l.pu, 0)),
-          qteRealisee: Math.max(0, finiteNum(l.qteRealisee, 0)),
-          sortOrder: Math.max(0, finiteNum(l.sortOrder, idx + 1)),
-          ref: (l.ref || '').slice(0, 80),
-          code: (l.code || '').slice(0, 80),
-          remarques: (l.remarques || '').slice(0, 2000),
-          avenantType: (l.avenantType || '').slice(0, 24),
+          unite: sliceCodepoints(l.unite || 'u', 24),
+          qtePrevue: Math.max(0, finiteNum(l.qtePrevue, 0)) || 0,
+          pu: Math.max(0, finiteNum(l.pu, 0)) || 0,
+          qteRealisee: Math.max(0, finiteNum(l.qteRealisee, 0)) || 0,
+          sortOrder: Math.max(0, finiteNum(l.sortOrder, idx + 1)) || 0,
+          ref: sliceCodepoints(l.ref || '', 80),
+          code: sliceCodepoints(l.code || '', 80),
+          remarques: sliceCodepoints(l.remarques || '', 2000),
+          avenantType: sliceCodepoints(l.avenantType || '', 24),
           updatedAt: serverTimestamp(),
         };
-        if (existingIds.has(l.id)) {
+        const prevData = existingById.get(l.id);
+        if (
+          isExistingDocUpdateCompatible(
+            prevData,
+            uid,
+            projectId,
+            ALLOWED_PC_BUDGET_KEYS
+          )
+        ) {
           updateOps.push((b) => b.update(ref, common));
         } else {
+          if (prevData) {
+            preDeleteOps.push((b) => b.delete(ref));
+          }
           createOps.push((b) =>
             b.set(ref, {
               ownerUid: uid,
@@ -2028,8 +2189,8 @@ export default function App() {
           );
         }
       });
-      await commitSplitBatchActions(updateOps, createOps);
-      const delOps = Array.from(existingIds)
+      await commitSplitBatchActions(updateOps, createOps, preDeleteOps);
+      const delOps = Array.from(projectExistingIds)
         .filter((eid) => !newIds.has(eid))
         .map((eid) => (b: ReturnType<typeof writeBatch>) =>
           b.delete(doc(db, 'controllers', uid, 'pcBudgetLines', eid))
@@ -2075,86 +2236,119 @@ export default function App() {
     }
   };
 
-  const toTronconPayload = (t: Omit<PcTroncon, 'id'>) => ({
-    ref: (t.ref || '').trim().slice(0, 40) || 'L1',
-    ordreEncodage: Math.max(0, Math.min(100000, Math.round(finiteNum(t.ordreEncodage, 0)))),
-    de: (t.de || '').slice(0, 40),
-    a: (t.a || '').slice(0, 40),
-    long: Math.max(0, Math.min(100000, finiteNum(t.long, 0))),
-    p_amo: Math.max(0, finiteNum(t.p_amo, 0)),
-    p_ava: Math.max(0, finiteNum(t.p_ava, 0)),
-    sf: Math.max(0, finiteNum(t.sf, 0)),
-    fond: Math.max(0, finiteNum(t.fond, 0)),
-    rev: Math.max(0, finiteNum(t.rev, 0)),
-    epExist: Math.max(0, finiteNum(t.epExist, 0)),
-    natureTuyau: (t.natureTuyau || 'BA').slice(0, 40),
-    dn: Math.max(0, finiteNum(t.dn, 0)),
-    diamExt: Math.max(0, finiteNum(t.diamExt, 0)),
-    milieu: (t.milieu || 'TN').slice(0, 40),
-    remblaiType: (t.remblaiType || 'Terrain Naturel').slice(0, 60),
-    chauxPourcent: Math.max(0, Math.min(100, finiteNum(t.chauxPourcent, 0))),
-    d9000Type: (t.d9000Type || '').slice(0, 40),
-    fait: t.fait !== false,
-    lt_force:
-      typeof t.lt_force === 'number' && Number.isFinite(t.lt_force) && t.lt_force >= 0
-        ? t.lt_force
-        : null,
-    insp_porter: Boolean(t.insp_porter),
-    insp_qte:
-      typeof t.insp_qte === 'number' && Number.isFinite(t.insp_qte) && t.insp_qte >= 0
-        ? t.insp_qte
-        : null,
-    cet_porter: Boolean(t.cet_porter),
-    cet_qte:
-      typeof t.cet_qte === 'number' && Number.isFinite(t.cet_qte) && t.cet_qte >= 0
-        ? t.cet_qte
-        : null,
-    cet_porteeA: (t.cet_porteeA || '').slice(0, 32),
-    hasRocheux: Boolean(t.hasRocheux),
-    rocheuxL: Math.max(0, finiteNum(t.rocheuxL, 0)),
-    rocheuxP: Math.max(0, finiteNum(t.rocheuxP, 0)),
-    hasCompact: Boolean(t.hasCompact),
-    compactL: Math.max(0, finiteNum(t.compactL, 0)),
-    compactP: Math.max(0, finiteNum(t.compactP, 0)),
-    hasRemplacement: Boolean(t.hasRemplacement),
-    remplacementL: Math.max(0, finiteNum(t.remplacementL, 0)),
-    remplacementP: Math.max(0, finiteNum(t.remplacementP, 0)),
-    hasBlindage: Boolean(t.hasBlindage),
-    blindageL: Math.max(0, finiteNum(t.blindageL, 0)),
-    blindageP: Math.max(0, finiteNum(t.blindageP, 0)),
-    avecEnrobage: Boolean(t.avecEnrobage),
-    cvAmoDint: Math.max(0, finiteNum(t.cvAmoDint, 0)),
-    cvAmoH: Math.max(0, finiteNum(t.cvAmoH, 0)),
-    cvAvaDint: Math.max(0, finiteNum(t.cvAvaDint, 0)),
-    cvAvaH: Math.max(0, finiteNum(t.cvAvaH, 0)),
-    updatedAt: serverTimestamp(),
-  });
+  const toTronconPayload = (t: Omit<PcTroncon, 'id'>) => {
+    const numPos = (v: unknown, fb = 0) => Math.max(0, finiteNum(v, fb)) || 0;
+    const nullablePos = (v: unknown) => {
+      if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) return null;
+      return v === 0 ? 0 : v;
+    };
+    return {
+      ref: sliceCodepoints((t.ref || '').trim(), 40) || 'L1',
+      ordreEncodage:
+        Math.max(0, Math.min(100000, Math.round(finiteNum(t.ordreEncodage, 0)))) ||
+        0,
+      de: sliceCodepoints(t.de || '', 40),
+      a: sliceCodepoints(t.a || '', 40),
+      long: Math.max(0, Math.min(100000, finiteNum(t.long, 0))) || 0,
+      p_amo: numPos(t.p_amo, 0),
+      p_ava: numPos(t.p_ava, 0),
+      sf: numPos(t.sf, 0),
+      fond: numPos(t.fond, 0),
+      rev: numPos(t.rev, 0),
+      epExist: numPos(t.epExist, 0),
+      natureTuyau: sliceCodepoints(t.natureTuyau || 'BA', 40) || 'BA',
+      dn: numPos(t.dn, 0),
+      diamExt: numPos(t.diamExt, 0),
+      milieu: sliceCodepoints(t.milieu || 'TN', 40) || 'TN',
+      remblaiType:
+        sliceCodepoints(t.remblaiType || 'Terrain Naturel', 60) ||
+        'Terrain Naturel',
+      chauxPourcent:
+        Math.max(0, Math.min(100, finiteNum(t.chauxPourcent, 0))) || 0,
+      d9000Type: sliceCodepoints(t.d9000Type || '', 40),
+      fait: t.fait !== false,
+      lt_force: nullablePos(t.lt_force),
+      insp_porter: Boolean(t.insp_porter),
+      insp_qte: nullablePos(t.insp_qte),
+      cet_porter: Boolean(t.cet_porter),
+      cet_qte: nullablePos(t.cet_qte),
+      cet_porteeA: sliceCodepoints(t.cet_porteeA || '', 32),
+      hasRocheux: Boolean(t.hasRocheux),
+      rocheuxL: numPos(t.rocheuxL, 0),
+      rocheuxP: numPos(t.rocheuxP, 0),
+      hasCompact: Boolean(t.hasCompact),
+      compactL: numPos(t.compactL, 0),
+      compactP: numPos(t.compactP, 0),
+      hasRemplacement: Boolean(t.hasRemplacement),
+      remplacementL: numPos(t.remplacementL, 0),
+      remplacementP: numPos(t.remplacementP, 0),
+      hasBlindage: Boolean(t.hasBlindage),
+      blindageL: numPos(t.blindageL, 0),
+      blindageP: numPos(t.blindageP, 0),
+      avecEnrobage: Boolean(t.avecEnrobage),
+      cvAmoDint: numPos(t.cvAmoDint, 0),
+      cvAmoH: numPos(t.cvAmoH, 0),
+      cvAvaDint: numPos(t.cvAvaDint, 0),
+      cvAvaH: numPos(t.cvAvaH, 0),
+      updatedAt: serverTimestamp(),
+    };
+  };
+
+  const ensureControllerProfileExists = async () => {
+    const controllerRef = doc(db, 'controllers', uid);
+    const snap = await getDoc(controllerRef);
+    if (!snap.exists()) {
+      const email = user?.email ?? 'controleur@inasep.local';
+      const displayName = sliceCodepoints(
+        user?.displayName ?? email.split('@')[0] ?? 'Contrôleur',
+        120
+      );
+      await setDoc(controllerRef, {
+        uid,
+        email,
+        displayName,
+        jtdUrl: PERMANENT_URLS.jtd,
+        inasepUrl: PERMANENT_URLS.inasep,
+        sitesnapUrl: PERMANENT_URLS.sitesnap,
+        linksLocked: true,
+        calendarInviteEmails: [],
+        boundAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  };
 
   const handleUpsertTroncon = async (
     troncon: Omit<PcTroncon, 'id'> & { id?: string }
   ) => {
     const id = sanitizeFirestoreId(troncon.id || `pctr-${Date.now()}`, 'pctr');
-    let isExisting = Boolean(
-      troncon.id && pcTroncons.some((t) => t.id === id || t.id === troncon.id)
-    );
     const path = `controllers/${uid}/pcTroncons/${id}`;
     try {
       const ref = doc(db, 'controllers', uid, 'pcTroncons', id);
-      if (!isExisting && troncon.id) {
-        const snap = await getDoc(ref);
-        isExisting = snap.exists();
-      }
+      const snap = await getDoc(ref);
       const payload = toTronconPayload(troncon);
-      if (isExisting) {
-        await updateDoc(ref, payload);
-      } else {
-        await setDoc(ref, {
-          ownerUid: uid,
-          projectId: troncon.projectId,
-          ...payload,
-          createdAt: serverTimestamp(),
-        });
+      if (snap.exists()) {
+        const snapData = snap.data() as Record<string, unknown>;
+        if (
+          isExistingDocUpdateCompatible(
+            snapData,
+            uid,
+            troncon.projectId,
+            ALLOWED_PC_TRONCON_KEYS
+          )
+        ) {
+          await updateDoc(ref, payload);
+          return;
+        }
+        await deleteDoc(ref);
       }
+      await ensureControllerProfileExists();
+      await setDoc(ref, {
+        ownerUid: uid,
+        projectId: troncon.projectId,
+        ...payload,
+        createdAt: serverTimestamp(),
+      });
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
     }
@@ -2175,31 +2369,54 @@ export default function App() {
   ) => {
     const path = `controllers/${uid}/pcTroncons`;
     try {
+      await ensureControllerProfileExists();
       const liveSnap = await getDocs(
         query(
           collection(db, 'controllers', uid, 'pcTroncons'),
           where('ownerUid', '==', uid)
         )
       );
-      const existingIds = new Set(
-        liveSnap.docs
-          .filter((d) => d.data().projectId === projectId)
-          .map((d) => d.id)
-      );
+      const existingById = new Map<string, Record<string, unknown>>();
+      const projectExistingIds = new Set<string>();
+      liveSnap.docs.forEach((d) => {
+        const data = d.data() as Record<string, unknown>;
+        existingById.set(d.id, data);
+        if (data.projectId === projectId) projectExistingIds.add(d.id);
+      });
       const usedTronconIds = new Set<string>();
       const normalizedTroncons = troncons.map((t, idx) => ({
         ...t,
         id: dedupeDocId(usedTronconIds, t.id || `pctr-${projectId}-${idx}`, 'pctr'),
       }));
       const newIds = new Set(normalizedTroncons.map((t) => t.id));
+      const preDeleteOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
       const updateOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
       const createOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
+      const trackedOps: Array<{
+        id: string;
+        ref: ReturnType<typeof doc>;
+        mode: 'update' | 'create';
+        payload: ReturnType<typeof toTronconPayload>;
+      }> = [];
+
       normalizedTroncons.forEach((t) => {
         const ref = doc(db, 'controllers', uid, 'pcTroncons', t.id);
         const payload = toTronconPayload(t);
-        if (existingIds.has(t.id)) {
+        const prevData = existingById.get(t.id);
+        if (
+          isExistingDocUpdateCompatible(
+            prevData,
+            uid,
+            projectId,
+            ALLOWED_PC_TRONCON_KEYS
+          )
+        ) {
           updateOps.push((b) => b.update(ref, payload));
+          trackedOps.push({ id: t.id, ref, mode: 'update', payload });
         } else {
+          if (prevData) {
+            preDeleteOps.push((b) => b.delete(ref));
+          }
           createOps.push((b) =>
             b.set(ref, {
               ownerUid: uid,
@@ -2208,10 +2425,48 @@ export default function App() {
               createdAt: serverTimestamp(),
             })
           );
+          trackedOps.push({ id: t.id, ref, mode: 'create', payload });
         }
       });
-      await commitSplitBatchActions(updateOps, createOps);
-      const dels = Array.from(existingIds)
+
+      try {
+        await commitSplitBatchActions(updateOps, createOps, preDeleteOps);
+      } catch (batchErr) {
+        console.warn(
+          '[B.O.C] Lot pcTroncons rejeté, bascule en récupération doc par doc :',
+          batchErr
+        );
+        for (const op of trackedOps) {
+          try {
+            if (op.mode === 'update') {
+              try {
+                await updateDoc(op.ref, op.payload);
+              } catch {
+                await deleteDoc(op.ref).catch(() => {});
+                await setDoc(op.ref, {
+                  ownerUid: uid,
+                  projectId,
+                  ...op.payload,
+                  createdAt: serverTimestamp(),
+                });
+              }
+            } else {
+              await deleteDoc(op.ref).catch(() => {});
+              await setDoc(op.ref, {
+                ownerUid: uid,
+                projectId,
+                ...op.payload,
+                createdAt: serverTimestamp(),
+              });
+            }
+          } catch (itemErr) {
+            console.error('[B.O.C] Échec tronçon individuel :', op.id, op.payload);
+            handleFirestoreError(itemErr, OperationType.WRITE, `${path}/${op.id}`);
+          }
+        }
+      }
+
+      const dels = Array.from(projectExistingIds)
         .filter((eid) => !newIds.has(eid))
         .map((eid) => (b: ReturnType<typeof writeBatch>) =>
           b.delete(doc(db, 'controllers', uid, 'pcTroncons', eid))
@@ -2228,31 +2483,31 @@ export default function App() {
 
   const toCarnetStatePayload = (s: Omit<PcCarnetState, 'id'>) => ({
     stateType: s.stateType,
-    key: (s.key || '').trim().slice(0, 140) || 'state',
-    posteId: (s.posteId || '').slice(0, 80),
-    libelle: (s.libelle || '').slice(0, 300),
-    unite: (s.unite || '').slice(0, 24),
-    formuleTxt: (s.formuleTxt || '').slice(0, 600),
-    quantite: finiteNum(s.quantite, 0),
-    qteSnapshot: finiteNum(s.qteSnapshot, 0),
-    valNum: finiteNum(s.valNum, 0),
-    valNum2: finiteNum(s.valNum2, 0),
-    porteeA: (s.porteeA || '').slice(0, 32),
+    key: sliceCodepoints((s.key || '').trim(), 140) || 'state',
+    posteId: sliceCodepoints(s.posteId || '', 80),
+    libelle: sliceCodepoints(s.libelle || '', 300),
+    unite: sliceCodepoints(s.unite || '', 24),
+    formuleTxt: sliceCodepoints(s.formuleTxt || '', 600),
+    quantite: finiteNum(s.quantite, 0) || 0,
+    qteSnapshot: finiteNum(s.qteSnapshot, 0) || 0,
+    valNum: finiteNum(s.valNum, 0) || 0,
+    valNum2: finiteNum(s.valNum2, 0) || 0,
+    porteeA: sliceCodepoints(s.porteeA || '', 32),
     coche: Boolean(s.coche),
     deverrouille: Boolean(s.deverrouille),
     ignored: Boolean(s.ignored),
-    posteIdSnapshot: (s.posteIdSnapshot || '').slice(0, 80),
-    annotation: (s.annotation || '').slice(0, 500),
-    formuleSupplement: (s.formuleSupplement || '').slice(0, 500),
-    textValue: (s.textValue || '').slice(0, 1000),
-    layerKey: (s.layerKey || '').slice(0, 60),
-    lExpr: (s.lExpr || '').slice(0, 120),
-    wExpr: (s.wExpr || '').slice(0, 120),
-    eExpr: (s.eExpr || '').slice(0, 120),
-    l: finiteNum(s.l, 0),
-    w: finiteNum(s.w, 0),
-    e: finiteNum(s.e, 0),
-    sortOrder: Math.max(0, finiteNum(s.sortOrder, 0)),
+    posteIdSnapshot: sliceCodepoints(s.posteIdSnapshot || '', 80),
+    annotation: sliceCodepoints(s.annotation || '', 500),
+    formuleSupplement: sliceCodepoints(s.formuleSupplement || '', 500),
+    textValue: sliceCodepoints(s.textValue || '', 1000),
+    layerKey: sliceCodepoints(s.layerKey || '', 60),
+    lExpr: sliceCodepoints(s.lExpr || '', 120),
+    wExpr: sliceCodepoints(s.wExpr || '', 120),
+    eExpr: sliceCodepoints(s.eExpr || '', 120),
+    l: finiteNum(s.l, 0) || 0,
+    w: finiteNum(s.w, 0) || 0,
+    e: finiteNum(s.e, 0) || 0,
+    sortOrder: Math.max(0, finiteNum(s.sortOrder, 0)) || 0,
     updatedAt: serverTimestamp(),
   });
 
@@ -2269,24 +2524,35 @@ export default function App() {
           where('ownerUid', '==', uid)
         )
       );
-      const existingIds = new Set(
-        liveSnap.docs
-          .filter((d) => d.data().projectId === projectId)
-          .map((d) => d.id)
-      );
+      const existingById = new Map<string, Record<string, unknown>>();
+      liveSnap.docs.forEach((d) => {
+        existingById.set(d.id, d.data() as Record<string, unknown>);
+      });
       const usedStateIds = new Set<string>();
       const dedupedStates = states.map((s, idx) => ({
         ...s,
         id: dedupeDocId(usedStateIds, s.id || `pccs-${projectId}-${idx}`, 'pccs'),
       }));
+      const preDeleteOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
       const updateOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
       const createOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
       dedupedStates.forEach((s) => {
         const ref = doc(db, 'controllers', uid, 'pcCarnetStates', s.id);
         const payload = toCarnetStatePayload(s);
-        if (existingIds.has(s.id)) {
+        const prevData = existingById.get(s.id);
+        if (
+          isExistingDocUpdateCompatible(
+            prevData,
+            uid,
+            projectId,
+            ALLOWED_PC_CARNET_KEYS
+          )
+        ) {
           updateOps.push((b) => b.update(ref, payload));
         } else {
+          if (prevData) {
+            preDeleteOps.push((b) => b.delete(ref));
+          }
           createOps.push((b) =>
             b.set(ref, {
               ownerUid: uid,
@@ -2297,7 +2563,7 @@ export default function App() {
           );
         }
       });
-      await commitSplitBatchActions(updateOps, createOps);
+      await commitSplitBatchActions(updateOps, createOps, preDeleteOps);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
     }
@@ -2594,8 +2860,10 @@ export default function App() {
         )
       );
       const existingById = new Map<string, PcDelayEvent>();
+      const existingRawById = new Map<string, Record<string, unknown>>();
       liveSnap.docs.forEach((d) => {
-        const data = d.data();
+        const data = d.data() as Record<string, unknown>;
+        existingRawById.set(d.id, data);
         if (data.projectId === projectId) {
           existingById.set(d.id, {
             id: d.id,
@@ -2617,18 +2885,27 @@ export default function App() {
         kind: ev.kind,
         startDate: /^\d{4}-\d{2}-\d{2}$/.test(ev.startDate) ? ev.startDate : '',
         endDate: /^\d{4}-\d{2}-\d{2}$/.test(ev.endDate) ? ev.endDate : '',
-        durationDays: Math.max(0, Math.min(5000, Math.round(finiteNum(ev.durationDays, 0)))),
+        durationDays: Math.max(0, Math.min(5000, Math.round(finiteNum(ev.durationDays, 0)))) || 0,
         unite: (ev.unite === 'JC' ? 'JC' : 'JO') as PcDelayUnit,
-        motif: (ev.motif || '').slice(0, 240),
-        observation: (ev.observation || '').slice(0, 600),
+        motif: sliceCodepoints(ev.motif || '', 240),
+        observation: sliceCodepoints(ev.observation || '', 600),
       }));
       const desiredIds = new Set(normalizedEvents.map((ev) => ev.id));
 
+      const preDeleteOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
       const updateOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
       const createOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
       normalizedEvents.forEach((ev) => {
         const prev = existingById.get(ev.id);
+        const prevRaw = existingRawById.get(ev.id);
+        const compatible = isExistingDocUpdateCompatible(
+          prevRaw,
+          uid,
+          projectId,
+          ALLOWED_PC_DELAY_KEYS
+        );
         if (
+          compatible &&
           prev &&
           prev.kind === ev.kind &&
           prev.startDate === ev.startDate &&
@@ -2651,9 +2928,10 @@ export default function App() {
           observation: ev.observation,
           updatedAt: serverTimestamp(),
         };
-        if (prev) {
+        if (compatible) {
           updateOps.push((b) => b.update(ref, common));
         } else {
+          if (prevRaw) preDeleteOps.push((b) => b.delete(ref));
           createOps.push((b) =>
             b.set(ref, {
               ownerUid: uid,
@@ -2665,7 +2943,7 @@ export default function App() {
         }
       });
 
-      await commitSplitBatchActions(updateOps, createOps);
+      await commitSplitBatchActions(updateOps, createOps, preDeleteOps);
 
       const delIds = Array.from(existingById.keys()).filter((id) => !desiredIds.has(id));
       for (let i = 0; i < delIds.length; i += 400) {
@@ -3763,6 +4041,21 @@ export default function App() {
         if (idxKnown >= 0) knownProjects[idxKnown] = nextProjectData;
       }
 
+      await ensureControllerProfileExists();
+      const projCheckSnap = await getDoc(
+        doc(db, 'controllers', uid, 'projects', targetProjId)
+      );
+      if (!projCheckSnap.exists()) {
+        const ensuredId = await handleUpsertProject(nextProjectData, {
+          silent: true,
+        });
+        if (!ensuredId) {
+          throw new Error(`Impossible de vérifier le chantier ${code}.`);
+        }
+        targetProjId = ensuredId;
+        nextProjectData.id = ensuredId;
+      }
+
       // Hydrater les collections natives Project-Controler (Meta, 3P, EA, Feuille de délai)
       const existingMeta = pcDossiers.find((m) => m.projectId === targetProjId);
       const metaRef = doc(db, 'controllers', uid, 'pcDossiers', targetProjId);
@@ -3981,34 +4274,46 @@ export default function App() {
             where('ownerUid', '==', uid)
           )
         );
-        const existingLineIds = new Set(
-          liveLineSnap.docs
-            .filter((docSnap) => docSnap.data().projectId === targetProjId)
-            .map((docSnap) => docSnap.id)
-        );
+        const existingByLineId = new Map<string, Record<string, unknown>>();
+        const existingLineIds = new Set<string>();
+        liveLineSnap.docs.forEach((docSnap) => {
+          const data = docSnap.data() as Record<string, unknown>;
+          existingByLineId.set(docSnap.id, data);
+          if (data.projectId === targetProjId) existingLineIds.add(docSnap.id);
+        });
         const newIds = new Set(importedLines.map((l) => l.id));
+        const budgetPreDeleteOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
         const budgetUpdateOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
         const budgetCreateOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
         importedLines.forEach((l) => {
           const ref = doc(db, 'controllers', uid, 'pcBudgetLines', l.id);
           const payload = {
             kind: l.kind,
-            poste: l.poste,
-            libelle: l.libelle,
-            unite: l.unite,
-            qtePrevue: l.qtePrevue,
-            pu: l.pu,
-            qteRealisee: l.qteRealisee,
-            sortOrder: l.sortOrder,
-            ref: l.ref || '',
-            code: l.code || '',
-            remarques: l.remarques || '',
-            avenantType: l.avenantType || '',
+            poste: sliceCodepoints(l.poste, 40) || 'P',
+            libelle: sliceCodepoints(l.libelle, 300) || sliceCodepoints(l.poste, 40) || 'P',
+            unite: sliceCodepoints(l.unite || 'fft', 24),
+            qtePrevue: Math.max(0, finiteNum(l.qtePrevue, 0)) || 0,
+            pu: Math.max(0, finiteNum(l.pu, 0)) || 0,
+            qteRealisee: Math.max(0, finiteNum(l.qteRealisee, 0)) || 0,
+            sortOrder: Math.max(0, finiteNum(l.sortOrder, 0)) || 0,
+            ref: sliceCodepoints(l.ref || '', 80),
+            code: sliceCodepoints(l.code || '', 80),
+            remarques: sliceCodepoints(l.remarques || '', 2000),
+            avenantType: sliceCodepoints(l.avenantType || '', 24),
             updatedAt: serverTimestamp(),
           };
-          if (existingLineIds.has(l.id)) {
+          const prevData = existingByLineId.get(l.id);
+          if (
+            isExistingDocUpdateCompatible(
+              prevData,
+              uid,
+              targetProjId,
+              ALLOWED_PC_BUDGET_KEYS
+            )
+          ) {
             budgetUpdateOps.push((b) => b.update(ref, payload));
           } else {
+            if (prevData) budgetPreDeleteOps.push((b) => b.delete(ref));
             budgetCreateOps.push((b) =>
               b.set(ref, {
                 ownerUid: uid,
@@ -4019,7 +4324,11 @@ export default function App() {
             );
           }
         });
-        await commitSplitBatchActions(budgetUpdateOps, budgetCreateOps);
+        await commitSplitBatchActions(
+          budgetUpdateOps,
+          budgetCreateOps,
+          budgetPreDeleteOps
+        );
         const delLineIds = Array.from(existingLineIds).filter(
           (id) => !newIds.has(id)
         );
@@ -4223,12 +4532,15 @@ export default function App() {
             where('ownerUid', '==', uid)
           )
         );
-        const existingEaIds = new Set(
-          liveEaSnap.docs
-            .filter((docSnap) => docSnap.data().projectId === targetProjId)
-            .map((docSnap) => docSnap.id)
-        );
+        const existingByEaId = new Map<string, Record<string, unknown>>();
+        const existingEaIds = new Set<string>();
+        liveEaSnap.docs.forEach((docSnap) => {
+          const data = docSnap.data() as Record<string, unknown>;
+          existingByEaId.set(docSnap.id, data);
+          if (data.projectId === targetProjId) existingEaIds.add(docSnap.id);
+        });
         const newEaIds = new Set(importedEas.map((e) => e.id));
+        const eaPreDeleteOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
         const eaUpdateOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
         const eaCreateOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
         importedEas.forEach((ea) => {
@@ -4242,9 +4554,18 @@ export default function App() {
             note: ea.note,
             updatedAt: serverTimestamp(),
           };
-          if (existingEaIds.has(ea.id)) {
+          const prevData = existingByEaId.get(ea.id);
+          if (
+            isExistingDocUpdateCompatible(
+              prevData,
+              uid,
+              targetProjId,
+              ALLOWED_PC_EA_KEYS
+            )
+          ) {
             eaUpdateOps.push((b) => b.update(ref, payload));
           } else {
+            if (prevData) eaPreDeleteOps.push((b) => b.delete(ref));
             eaCreateOps.push((b) =>
               b.set(ref, {
                 ownerUid: uid,
@@ -4255,7 +4576,7 @@ export default function App() {
             );
           }
         });
-        await commitSplitBatchActions(eaUpdateOps, eaCreateOps);
+        await commitSplitBatchActions(eaUpdateOps, eaCreateOps, eaPreDeleteOps);
         const delEaIds = Array.from(existingEaIds).filter(
           (id) => !newEaIds.has(id)
         );
@@ -4818,13 +5139,16 @@ export default function App() {
             where('ownerUid', '==', uid)
           )
         );
-        const existingDelIds = new Set(
-          liveDelSnap.docs
-            .filter((docSnap) => docSnap.data().projectId === targetProjId)
-            .map((docSnap) => docSnap.id)
-        );
+        const existingByDelId = new Map<string, Record<string, unknown>>();
+        const existingDelIds = new Set<string>();
+        liveDelSnap.docs.forEach((docSnap) => {
+          const data = docSnap.data() as Record<string, unknown>;
+          existingByDelId.set(docSnap.id, data);
+          if (data.projectId === targetProjId) existingDelIds.add(docSnap.id);
+        });
         const newDelIds = new Set(importedDelayEvents.map((ev) => ev.id));
 
+        const delPreDeleteOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
         const delUpdateOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
         const delCreateOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
         importedDelayEvents.forEach((ev) => {
@@ -4835,13 +5159,22 @@ export default function App() {
             endDate: ev.endDate,
             durationDays: ev.durationDays,
             unite: ev.unite,
-            motif: ev.motif,
-            observation: ev.observation,
+            motif: sliceCodepoints(ev.motif, 240),
+            observation: sliceCodepoints(ev.observation, 600),
             updatedAt: serverTimestamp(),
           };
-          if (existingDelIds.has(ev.id)) {
+          const prevData = existingByDelId.get(ev.id);
+          if (
+            isExistingDocUpdateCompatible(
+              prevData,
+              uid,
+              targetProjId,
+              ALLOWED_PC_DELAY_KEYS
+            )
+          ) {
             delUpdateOps.push((b) => b.update(ref, payload));
           } else {
+            if (prevData) delPreDeleteOps.push((b) => b.delete(ref));
             delCreateOps.push((b) =>
               b.set(ref, {
                 ownerUid: uid,
@@ -4852,7 +5185,7 @@ export default function App() {
             );
           }
         });
-        await commitSplitBatchActions(delUpdateOps, delCreateOps);
+        await commitSplitBatchActions(delUpdateOps, delCreateOps, delPreDeleteOps);
 
         const delDelayIds = Array.from(existingDelIds).filter(
           (id) => !newDelIds.has(id)

@@ -719,7 +719,11 @@ export function matchPosteTerrassement(
     }
     return false;
   };
-  const candidates = all.filter((p) => isTerr(p) && matchDn(p) && matchPmr(p));
+  const byTerr = all.filter(isTerr);
+  let candidates = byTerr.filter((p) => matchDn(p) && matchPmr(p));
+  if (!candidates.length) candidates = byTerr.filter(matchPmr);
+  if (!candidates.length) candidates = byTerr.filter(matchDn);
+  if (!candidates.length) candidates = byTerr;
   if (!candidates.length) return null;
   const milRaw = (milieu || 'TN').toUpperCase();
   const mil =
@@ -737,6 +741,19 @@ export function matchPosteTerrassement(
   return byMil[0] || candidates[0] || null;
 }
 
+const TUYAU_MATERIAUX_KEYWORDS: Record<string, string[]> = {
+  bna: ['beton non arme', 'bna'],
+  ba: ['beton arme'],
+  b: ['beton'],
+  fonte: ['fonte ductile', 'fonte grise', 'fonte', 'ductile'],
+  ft: ['fonte ductile', 'fonte grise', 'fonte', 'ductile'],
+  pvc: ['pvc', 'chlorure de polyvinyle'],
+  pp: ['polypropylene', 'polypropy'],
+  pehd: ['polyethylene', 'pehd', 'pe hd'],
+  gres: ['gres'],
+  gr: ['gres'],
+};
+
 export function matchPosteTuyau(
   data: PcProjectV2,
   dn: number,
@@ -745,23 +762,52 @@ export function matchPosteTuyau(
   if (!dn) return null;
   const all = getAllPostes(data);
   const nat = normSearch(nature || '');
+  const dnRegex = new RegExp(`(?:^|\\D)${dn}(?:\\D|$)`);
   const candidates = all.filter((p) => {
     const d = normSearch(p.desc);
     const isPose =
-      (d.includes('canalisation') || d.includes('tuyau') || d.includes('conduite') || d.includes('egout')) &&
+      (d.includes('canalisation') ||
+        d.includes('tuyau') ||
+        d.includes('conduite') ||
+        d.includes('egout') ||
+        d.includes('collecteur') ||
+        d.includes('pose de')) &&
       !d.includes('terrassement') &&
+      !d.includes('fouille') &&
+      !d.includes('deblai') &&
       !d.includes('inspection') &&
+      !d.includes('camera') &&
+      !d.includes('autotract') &&
+      !d.includes('visuel') &&
       !d.includes('raccord') &&
-      !d.includes('demolition');
+      !d.includes('demolition') &&
+      !d.includes('drainage') &&
+      !d.includes('enrobage') &&
+      !d.includes('joint');
     if (!isPose) return false;
-    const mDn = d.match(/(?:dn|ø|diam[eè]tre)\s*(\d+)/i);
+    const mDeEq = d.match(/\bde\s*=\s*(\d+)/);
+    if (mDeEq) return parseInt(mDeEq[1], 10) === dn;
+    const mDnEq = d.match(/\bdn\s*=\s*(\d+)/);
+    if (mDnEq) return parseInt(mDnEq[1], 10) === dn;
+    const mDn = d.match(/(?:dn|ø|diam[eè]tre)\s*[:=]?\s*(\d+)/i);
     if (mDn && parseInt(mDn[1], 10) === dn) return true;
-    return d.includes(String(dn));
+    const mDnLe = d.match(/\bdn\s*<=\s*(\d+)/);
+    if (mDnLe && dn <= parseInt(mDnLe[1], 10)) return true;
+    return dnRegex.test(d);
   });
   if (!candidates.length) return null;
   if (nat) {
-    const withNat = candidates.find((p) => normSearch(p.desc).includes(nat));
+    const matKeys = TUYAU_MATERIAUX_KEYWORDS[nat] || [nat];
+    const withNat = candidates.find((p) => {
+      const d = normSearch(p.desc);
+      if (nat === 'ba' && d.includes('non arme')) return false;
+      return matKeys.some((kw) => d.includes(kw));
+    });
     if (withNat) return withNat;
+    const looseNat = candidates.find((p) =>
+      matKeys.some((kw) => normSearch(p.desc).includes(kw))
+    );
+    if (looseNat) return looseNat;
   }
   return candidates[0];
 }
@@ -864,8 +910,50 @@ export function matchPosteRemp(data: PcProjectV2): PcPosteItem | null {
   );
 }
 
-export function matchPosteRemblai(data: PcProjectV2): PcPosteItem | null {
+export function matchPosteRemblai(data: PcProjectV2, remblaiType?: string): PcPosteItem | null {
   const all = getAllPostes(data);
+  const remb = normSearch(remblaiType || '');
+  if (remb) {
+    if (remb.includes('sable')) {
+      const m =
+        all.find((p) => {
+          const d = normSearch(p.desc);
+          return d.includes('remblai') && d.includes('sable') && d.includes('ciment');
+        }) ||
+        all.find((p) => {
+          const d = normSearch(p.desc);
+          return d.includes('remblai') && d.includes('sable');
+        });
+      if (m) return m;
+    }
+    if (remb.includes('empierrement') || remb.includes('0/32') || remb.includes('inerte')) {
+      const m = all.find((p) => {
+        const d = normSearch(p.desc);
+        return (
+          d.includes('remblai') &&
+          (d.includes('empierrement') ||
+            d.includes('0/32') ||
+            d.includes('inerte') ||
+            d.includes('concasse'))
+        );
+      });
+      if (m) return m;
+    }
+    if (remb.includes('beton')) {
+      const m = all.find((p) => {
+        const d = normSearch(p.desc);
+        return d.includes('remblai') && d.includes('beton');
+      });
+      if (m) return m;
+    }
+    if (remb.includes('apport')) {
+      const m = all.find((p) => {
+        const d = normSearch(p.desc);
+        return d.includes('remblai') && (d.includes('apport') || d.includes('exterieur'));
+      });
+      if (m) return m;
+    }
+  }
   return (
     all.find((p) => {
       const d = normSearch(p.desc);
@@ -1530,7 +1618,7 @@ export function generateCarnetLines(data: PcProjectV2): PcCarnetRow[] {
       const pRemb =
         remblaiStr.toLowerCase().includes('chaul') && matchPosteChaux(data)
           ? matchPosteChaux(data)
-          : matchPosteRemblai(data);
+          : matchPosteRemblai(data, remblaiStr);
       pushRow(
         mkAutoKey(t.ref, 'remblai'),
         pRemb,
