@@ -2458,8 +2458,8 @@ export function buildInasepDelaySheetHtml(data: PcProjectV2): string {
   const summaryH = 5.3 + drestCount * 6.2;
   const logoSrc =
     typeof window !== 'undefined'
-      ? `${window.location.origin}/assets/inasep-logo.png`
-      : '/assets/inasep-logo.png';
+      ? new URL(`${import.meta.env.BASE_URL}assets/inasep-logo.png`, document.baseURI || window.location.href).href
+      : `${import.meta.env.BASE_URL}assets/inasep-logo.png`;
 
   const hdrRight = `<div class="hdr-r"><img src="${escHtml(logoSrc)}" alt="INASEP"><span class="nom">Intercommunale Namuroise de Services Publics</span><span class="sub">S.C.R.L – Association de Communes</span><span class="sub">Parc industriel | Rue des Viaux 1b | 5100 Naninne</span><span class="sub">Tél. : 081 40 75 11 | Fax : 081 40 75 75</span><span class="sub">www.inasep.be | info@inasep.be</span></div>`;
   const hdrLeft = `<div class="hdr-l"><div class="admin-row"><span class="lbl">Maître d’ouvrage :</span><span class="val">${escHtml(info.mo || 'I.N.A.S.E.P.')}</span></div><div class="admin-row"><span class="lbl">Auteur de projet :</span><span class="val">${escHtml(info.auteur || 'I.N.A.S.E.P.')}</span></div><div class="admin-row"><span class="lbl">Travaux de :</span><span class="val">${escHtml(info.intitule || data.nomProjet || '')}</span></div><div class="admin-row"><span class="lbl">Entrepreneur :</span><span class="val">${escHtml(info.entrepreneur || '')}</span></div><div class="admin-row"><span class="lbl">N° de marché :</span><span class="val">${escHtml(info.marche || '')}</span></div><div class="admin-row"><span class="lbl">Lieu des travaux :</span><span class="val">${escHtml(info.lieu || '')}</span></div></div>`;

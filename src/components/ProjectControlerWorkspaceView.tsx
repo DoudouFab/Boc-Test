@@ -8128,7 +8128,7 @@ export const ProjectControlerWorkspaceView: React.FC<ProjectControlerWorkspaceVi
             </button>
 
             <img
-              src="/assets/inasep-logo.png"
+              src={`${import.meta.env.BASE_URL}assets/inasep-logo.png`}
               alt="INASEP"
               className="h-9 w-auto object-contain rounded bg-white px-1 py-0.5 shrink-0"
             />

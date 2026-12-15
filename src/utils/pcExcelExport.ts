@@ -1432,7 +1432,7 @@ export async function buildFeuilleDelaisWorkbook(data: PcProjectV2): Promise<Exc
   ];
 
   try {
-    const resp = await fetch('/assets/inasep-logo.png');
+    const resp = await fetch(`${import.meta.env.BASE_URL}assets/inasep-logo.png`);
     if (resp.ok) {
       const ab = await resp.arrayBuffer();
       const imgId = wb.addImage({ buffer: ab, extension: 'png' });

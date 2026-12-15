@@ -289,11 +289,11 @@ interface PdfFontFamily {
 
 async function ensurePdfFonts(doc: jsPDF): Promise<PdfFontFamily> {
   const [sansReg, sansBold, sansItal, monoReg, monoBold] = await Promise.all([
-    fetchFontBase64('/fonts/LiberationSans-Regular.ttf'),
-    fetchFontBase64('/fonts/LiberationSans-Bold.ttf'),
-    fetchFontBase64('/fonts/LiberationSans-Italic.ttf'),
-    fetchFontBase64('/fonts/JetBrainsMono-Regular.ttf'),
-    fetchFontBase64('/fonts/JetBrainsMono-Bold.ttf'),
+    fetchFontBase64(`${import.meta.env.BASE_URL}fonts/LiberationSans-Regular.ttf`),
+    fetchFontBase64(`${import.meta.env.BASE_URL}fonts/LiberationSans-Bold.ttf`),
+    fetchFontBase64(`${import.meta.env.BASE_URL}fonts/LiberationSans-Italic.ttf`),
+    fetchFontBase64(`${import.meta.env.BASE_URL}fonts/JetBrainsMono-Regular.ttf`),
+    fetchFontBase64(`${import.meta.env.BASE_URL}fonts/JetBrainsMono-Bold.ttf`),
   ]);
 
   let sans = 'helvetica';
@@ -1498,7 +1498,7 @@ export async function generateCumulConcordancePdfBlob(data: PcProjectV2): Promis
 
 async function fetchInasepLogoDataUrl(): Promise<string | null> {
   try {
-    const resp = await fetch('/assets/inasep-logo.png');
+    const resp = await fetch(`${import.meta.env.BASE_URL}assets/inasep-logo.png`);
     if (!resp.ok) return null;
     const blob = await resp.blob();
     return await new Promise<string | null>((resolve) => {

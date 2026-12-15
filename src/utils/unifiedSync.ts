@@ -414,11 +414,12 @@ export async function reconcileProjectPriorityCascade(params: {
 
   type BatchOp = (b: ReturnType<typeof writeBatch>) => void;
   const deleteOps: BatchOp[] = [];
-  const writeOps: BatchOp[] = [];
+  const updateOps: BatchOp[] = [];
+  const createOps: BatchOp[] = [];
 
   if (projectNeedsUpdate) {
     const projRef = doc(db, 'controllers', uid, 'projects', project.id);
-    writeOps.push((b) =>
+    updateOps.push((b) =>
       b.update(projRef, {
         startDate: nextStartDate,
         contractualEndDate: nextContractualEnd,
@@ -488,7 +489,7 @@ export async function reconcileProjectPriorityCascade(params: {
         !existing.allDay ||
         existing.startTime !== ''
       ) {
-        writeOps.push((b) =>
+        updateOps.push((b) =>
           b.update(ref, {
             title: desired.title,
             details: desired.details,
@@ -502,7 +503,7 @@ export async function reconcileProjectPriorityCascade(params: {
         calendarUpdated += 1;
       }
     } else {
-      writeOps.push((b) =>
+      createOps.push((b) =>
         b.set(ref, {
           ownerUid: uid,
           projectId: project.id,
@@ -565,7 +566,7 @@ export async function reconcileProjectPriorityCascade(params: {
       if (j.id.startsWith('pcjdt-')) {
         deleteOps.push((b) => b.delete(ref));
       } else {
-        writeOps.push((b) =>
+        updateOps.push((b) =>
           b.update(ref, {
             specialType: 'normal',
             prioritySource: 'manual',
@@ -602,7 +603,7 @@ export async function reconcileProjectPriorityCascade(params: {
         target.evenements !== desired.evenementsText;
 
       if (needsSync) {
-        writeOps.push((b) =>
+        updateOps.push((b) =>
           b.update(ref, {
             specialType: desired.specialType,
             prioritySource: 'feuille-delai',
@@ -631,7 +632,7 @@ export async function reconcileProjectPriorityCascade(params: {
       const hFin = normTime(meta?.horaireFin, '16:00');
       const prepose = (meta?.preposeSurveillance || '').slice(0, 120);
 
-      writeOps.push((b) =>
+      createOps.push((b) =>
         b.set(ref, {
           ownerUid: uid,
           projectId: project.id,
@@ -682,23 +683,48 @@ export async function reconcileProjectPriorityCascade(params: {
     }
   }
 
-  const runBatched = async (ops: BatchOp[], opPath: string) => {
-    for (let i = 0; i < ops.length; i += 400) {
-      const batch = writeBatch(db);
-      ops.slice(i, i + 400).forEach((fn) => fn(batch));
-      try {
-        await batch.commit();
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, opPath);
-      }
+  const runBatched = async (ops: BatchOp[], chunkSize: number, opPath: string) => {
+    const chunks: BatchOp[][] = [];
+    for (let i = 0; i < ops.length; i += chunkSize) {
+      chunks.push(ops.slice(i, i + chunkSize));
+    }
+    const waveSize = chunkSize <= 10 ? 6 : 1;
+    for (let w = 0; w < chunks.length; w += waveSize) {
+      await Promise.all(
+        chunks.slice(w, w + waveSize).map(async (chunk) => {
+          const batch = writeBatch(db);
+          chunk.forEach((fn) => fn(batch));
+          try {
+            await batch.commit();
+          } catch (batchErr) {
+            console.warn(
+              `[B.O.C] Lot cascade rejeté (${opPath}, ${chunk.length} ops), récupération unitaire :`,
+              batchErr
+            );
+            for (const fn of chunk) {
+              try {
+                const single = writeBatch(db);
+                fn(single);
+                await single.commit();
+              } catch (itemErr) {
+                console.warn(`[B.O.C] Opération cascade ignorée (${opPath}) :`, itemErr);
+              }
+            }
+          }
+        })
+      );
     }
   };
 
   if (deleteOps.length > 0) {
-    await runBatched(deleteOps, `controllers/${uid}/priority-cascade-delete`);
+    await runBatched(deleteOps, 400, `controllers/${uid}/priority-cascade-delete`);
   }
-  if (writeOps.length > 0) {
-    await runBatched(writeOps, `controllers/${uid}/priority-cascade-write`);
+  if (updateOps.length > 0) {
+    await runBatched(updateOps, 400, `controllers/${uid}/priority-cascade-update`);
+  }
+  if (createOps.length > 0) {
+    // Chaque création appelle controllerDocExists() + validProjectRef() (= 2 exists() par doc, max 20 par batch)
+    await runBatched(createOps, 5, `controllers/${uid}/priority-cascade-create`);
   }
 
   return {

@@ -144,7 +144,7 @@ export const JdtA4Sheet: React.FC<JdtA4SheetProps> = ({
                     <td className="a4-logo-box">
                       <img
                         className="a4-logo"
-                        src="/assets/inasep-jdt-logo.jpg"
+                        src={`${import.meta.env.BASE_URL}assets/inasep-jdt-logo.jpg`}
                         alt="INASEP"
                       />
                     </td>
@@ -413,7 +413,7 @@ export const JdtA4Sheet: React.FC<JdtA4SheetProps> = ({
                   <div>Et assainissement des eaux</div>
                   <img
                     className="a4-stamp-logo"
-                    src="/assets/inasep-jdt-logo.jpg"
+                    src={`${import.meta.env.BASE_URL}assets/inasep-jdt-logo.jpg`}
                     alt="INASEP"
                   />
                 </div>

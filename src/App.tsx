@@ -312,6 +312,39 @@ const ALLOWED_PC_DELAY_KEYS = new Set([
   'updatedAt',
 ]);
 
+const ALLOWED_PC_DOSSIER_KEYS = new Set([
+  'ownerUid',
+  'projectId',
+  'entrepriseNom',
+  'entrepriseAdresse',
+  'adresseChantier',
+  'preposeSurveillance',
+  'horaireDebut',
+  'horaireFin',
+  'osDate',
+  'baseDelai',
+  'uniteDelai',
+  'dateMes',
+  'tvaRate',
+  'notesAdmin',
+  'references',
+  'pseudo',
+  'mo',
+  'auteur',
+  'controleur',
+  'jdtStatus',
+  'standbySince',
+  'closedAt',
+  'mesDuree',
+  'mesUnite',
+  'finCalendrier',
+  'compteurTroncons',
+  'ordreTroncons',
+  'standbyPeriods',
+  'createdAt',
+  'updatedAt',
+]);
+
 const isExistingDocUpdateCompatible = (
   data: Record<string, unknown> | undefined,
   uid: string,
@@ -327,30 +360,78 @@ const isExistingDocUpdateCompatible = (
 const commitSplitBatchActions = async (
   updateOps: Array<(b: ReturnType<typeof writeBatch>) => void>,
   createOps: Array<(b: ReturnType<typeof writeBatch>) => void>,
-  preDeleteOps: Array<(b: ReturnType<typeof writeBatch>) => void> = []
+  preDeleteOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [],
+  opts?: { continueOnSingleError?: boolean; label?: string }
+): Promise<number> => {
+  let failedSingles = 0;
+  const runBatchList = async (
+    ops: Array<(b: ReturnType<typeof writeBatch>) => void>,
+    chunkSize: number,
+    waveSize: number
+  ) => {
+    const chunks: Array<Array<(b: ReturnType<typeof writeBatch>) => void>> = [];
+    for (let i = 0; i < ops.length; i += chunkSize) {
+      chunks.push(ops.slice(i, i + chunkSize));
+    }
+    for (let w = 0; w < chunks.length; w += waveSize) {
+      await Promise.all(
+        chunks.slice(w, w + waveSize).map(async (chunk) => {
+          const b = writeBatch(db);
+          chunk.forEach((fn) => fn(b));
+          try {
+            await b.commit();
+          } catch (batchErr) {
+            console.warn(
+              `[B.O.C] Lot ${opts?.label || 'batch'} (${chunk.length} ops) rejeté, récupération doc par doc :`,
+              batchErr
+            );
+            for (const fn of chunk) {
+              try {
+                const sb = writeBatch(db);
+                fn(sb);
+                await sb.commit();
+              } catch (singleErr) {
+                failedSingles += 1;
+                if (!opts?.continueOnSingleError) {
+                  throw singleErr;
+                }
+                console.error(
+                  `[B.O.C] Document ignoré (${opts?.label || 'batch'}) :`,
+                  singleErr
+                );
+              }
+            }
+          }
+        })
+      );
+    }
+  };
+
+  if (preDeleteOps.length > 0) await runBatchList(preDeleteOps, 400, 1);
+  if (updateOps.length > 0) await runBatchList(updateOps, 400, 1);
+  if (createOps.length > 0) await runBatchList(createOps, 5, 6);
+  return failedSingles;
+};
+
+const commitDeleteRefsWithFallback = async (
+  refs: Array<ReturnType<typeof doc>>,
+  continueOnSingleError = false
 ) => {
-  for (let i = 0; i < preDeleteOps.length; i += 400) {
+  for (let i = 0; i < refs.length; i += 400) {
+    const chunk = refs.slice(i, i + 400);
     const b = writeBatch(db);
-    preDeleteOps.slice(i, i + 400).forEach((fn) => fn(b));
-    await b.commit();
-  }
-  for (let i = 0; i < updateOps.length; i += 400) {
-    const b = writeBatch(db);
-    updateOps.slice(i, i + 400).forEach((fn) => fn(b));
-    await b.commit();
-  }
-  const createChunks: Array<Array<(b: ReturnType<typeof writeBatch>) => void>> = [];
-  for (let i = 0; i < createOps.length; i += 3) {
-    createChunks.push(createOps.slice(i, i + 3));
-  }
-  for (let i = 0; i < createChunks.length; i += 4) {
-    await Promise.all(
-      createChunks.slice(i, i + 4).map((chunk) => {
-        const b = writeBatch(db);
-        chunk.forEach((fn) => fn(b));
-        return b.commit();
-      })
-    );
+    chunk.forEach((ref) => b.delete(ref));
+    try {
+      await b.commit();
+    } catch {
+      for (const ref of chunk) {
+        try {
+          await deleteDoc(ref);
+        } catch (err) {
+          if (!continueOnSingleError) throw err;
+        }
+      }
+    }
   }
 };
 
@@ -1961,11 +2042,8 @@ export default function App() {
     };
     try {
       const ref = doc(db, 'controllers', uid, 'pcDossiers', safeProjectId);
-      let isExisting = Boolean(existingMeta);
-      if (!isExisting) {
-        const snap = await getDoc(ref);
-        isExisting = snap.exists();
-      }
+      const snap = await getDoc(ref);
+      const snapData = snap.exists() ? (snap.data() as Record<string, unknown>) : undefined;
       const cleanPeriods: JdtStandbyPeriod[] = (meta.standbyPeriods ?? existingMeta?.standbyPeriods ?? [])
         .slice(0, 20)
         .map((sp, i) => ({
@@ -2034,9 +2112,30 @@ export default function App() {
         standbyPeriods: cleanPeriods,
         updatedAt: serverTimestamp(),
       };
-      if (isExisting) {
-        await updateDoc(ref, payload);
+      if (
+        snap.exists() &&
+        isExistingDocUpdateCompatible(
+          snapData,
+          uid,
+          safeProjectId,
+          ALLOWED_PC_DOSSIER_KEYS
+        )
+      ) {
+        try {
+          await updateDoc(ref, payload);
+        } catch {
+          await deleteDoc(ref).catch(() => {});
+          await setDoc(ref, {
+            ownerUid: uid,
+            projectId: safeProjectId,
+            ...payload,
+            createdAt: serverTimestamp(),
+          });
+        }
       } else {
+        if (snap.exists()) {
+          await deleteDoc(ref).catch(() => {});
+        }
         await setDoc(ref, {
           ownerUid: uid,
           projectId: safeProjectId,
@@ -2460,7 +2559,12 @@ export default function App() {
               });
             }
           } catch (itemErr) {
-            console.error('[B.O.C] Échec tronçon individuel :', op.id, op.payload);
+            console.error('[B.O.C] Échec tronçon individuel :', {
+              id: op.id,
+              projectId,
+              mode: op.mode,
+              payload: op.payload,
+            });
             handleFirestoreError(itemErr, OperationType.WRITE, `${path}/${op.id}`);
           }
         }
@@ -2513,7 +2617,8 @@ export default function App() {
 
   const handleUpsertCarnetStates = async (
     projectId: string,
-    states: PcCarnetState[]
+    states: PcCarnetState[],
+    options?: { continueOnSingleError?: boolean }
   ) => {
     if (states.length === 0) return;
     const path = `controllers/${uid}/pcCarnetStates`;
@@ -2563,24 +2668,27 @@ export default function App() {
           );
         }
       });
-      await commitSplitBatchActions(updateOps, createOps, preDeleteOps);
+      await commitSplitBatchActions(updateOps, createOps, preDeleteOps, {
+        continueOnSingleError: options?.continueOnSingleError,
+        label: 'pcCarnetStates',
+      });
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
     }
   };
 
-  const handleDeleteCarnetStates = async (ids: string[]) => {
+  const handleDeleteCarnetStates = async (
+    ids: string[],
+    options?: { continueOnSingleError?: boolean }
+  ) => {
     if (ids.length === 0) return;
     const path = `controllers/${uid}/pcCarnetStates`;
     try {
       const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
-      for (let i = 0; i < uniqueIds.length; i += 400) {
-        const b = writeBatch(db);
-        uniqueIds.slice(i, i + 400).forEach((id) =>
-          b.delete(doc(db, 'controllers', uid, 'pcCarnetStates', id))
-        );
-        await b.commit();
-      }
+      await commitDeleteRefsWithFallback(
+        uniqueIds.map((id) => doc(db, 'controllers', uid, 'pcCarnetStates', id)),
+        options?.continueOnSingleError
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, path);
     }
@@ -3775,9 +3883,16 @@ export default function App() {
       if (/^\d{4}-\d{2}-\d{2}/.test(trimmed)) {
         return trimmed.slice(0, 10);
       }
+      if (/^\d{4}-\d{2}$/.test(trimmed)) {
+        return `${trimmed}-01`;
+      }
       const frMatch = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(trimmed);
       if (frMatch) {
         return `${frMatch[3]}-${frMatch[2]}-${frMatch[1]}`;
+      }
+      const frMonthMatch = /^(\d{2})\/(\d{4})$/.exec(trimmed);
+      if (frMonthMatch) {
+        return `${frMonthMatch[2]}-${frMonthMatch[1]}-01`;
       }
       return fallback;
     };
@@ -4196,9 +4311,33 @@ export default function App() {
         ordreTroncons: hydratedMeta.ordreTroncons || 0,
         updatedAt: serverTimestamp(),
       };
-      if (metaSnap.exists()) {
-        await updateDoc(metaRef, metaFields);
+      const metaData = metaSnap.exists()
+        ? (metaSnap.data() as Record<string, unknown>)
+        : undefined;
+      if (
+        metaSnap.exists() &&
+        isExistingDocUpdateCompatible(
+          metaData,
+          uid,
+          targetProjId,
+          ALLOWED_PC_DOSSIER_KEYS
+        )
+      ) {
+        try {
+          await updateDoc(metaRef, metaFields);
+        } catch {
+          await deleteDoc(metaRef).catch(() => {});
+          await setDoc(metaRef, {
+            ownerUid: uid,
+            projectId: targetProjId,
+            ...metaFields,
+            createdAt: serverTimestamp(),
+          });
+        }
       } else {
+        if (metaSnap.exists()) {
+          await deleteDoc(metaRef).catch(() => {});
+        }
         await setDoc(metaRef, {
           ownerUid: uid,
           projectId: targetProjId,
@@ -4206,6 +4345,45 @@ export default function App() {
           createdAt: serverTimestamp(),
         });
       }
+
+      lastProjectId = targetProjId;
+      if (Array.isArray(d.mrPostes) && d.mrPostes.length > 0) {
+        try {
+          const normalizedMr = d.mrPostes
+            .filter((mp): mp is Record<string, unknown> => Boolean(mp && typeof mp === 'object'))
+            .map((mp) => {
+              const qVal = parsePcNum(mp.quantite ?? mp.qte, 0);
+              const tp = safeStr(mp.typePrix).toUpperCase();
+              const u = safeStr(mp.unite);
+              return {
+                numero: safeStr(mp.numero),
+                code: safeStr(mp.code),
+                chapitre: safeStr(mp.chapitre),
+                typePrix: tp,
+                libelle: safeStr(mp.libelle),
+                unite: u,
+                qte: qVal,
+                quantite: qVal,
+                qteUnitaire: /^(QF|PM)$/i.test(tp) || (qVal === 0 && /^(QF|PM)$/i.test(u)),
+                section: safeStr(mp.section),
+                remarques: safeStr(mp.remarques),
+              };
+            });
+          window.localStorage.setItem(
+            `boc_pc_mr_${targetProjId}`,
+            JSON.stringify({
+              fileName: safeStr(d.metreRecapMeta?.fileName) || 'Métré Récapitulatif (JSON)',
+              postes: normalizedMr,
+            })
+          );
+          window.dispatchEvent(
+            new CustomEvent('boc-mr-updated', { detail: { projectId: targetProjId } })
+          );
+        } catch {
+          // ignore localStorage errors
+        }
+      }
+      const importWarnings: string[] = [];
 
       // Hydrater les lignes 3P & Avenants si présentes
       const importedLines: PcBudgetLine[] = [];
@@ -4268,76 +4446,79 @@ export default function App() {
       pushLines(d.avenants, 'avenant');
 
       if (hasBudgetPayload) {
-        const liveLineSnap = await getDocs(
-          query(
-            collection(db, 'controllers', uid, 'pcBudgetLines'),
-            where('ownerUid', '==', uid)
-          )
-        );
-        const existingByLineId = new Map<string, Record<string, unknown>>();
-        const existingLineIds = new Set<string>();
-        liveLineSnap.docs.forEach((docSnap) => {
-          const data = docSnap.data() as Record<string, unknown>;
-          existingByLineId.set(docSnap.id, data);
-          if (data.projectId === targetProjId) existingLineIds.add(docSnap.id);
-        });
-        const newIds = new Set(importedLines.map((l) => l.id));
-        const budgetPreDeleteOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
-        const budgetUpdateOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
-        const budgetCreateOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
-        importedLines.forEach((l) => {
-          const ref = doc(db, 'controllers', uid, 'pcBudgetLines', l.id);
-          const payload = {
-            kind: l.kind,
-            poste: sliceCodepoints(l.poste, 40) || 'P',
-            libelle: sliceCodepoints(l.libelle, 300) || sliceCodepoints(l.poste, 40) || 'P',
-            unite: sliceCodepoints(l.unite || 'fft', 24),
-            qtePrevue: Math.max(0, finiteNum(l.qtePrevue, 0)) || 0,
-            pu: Math.max(0, finiteNum(l.pu, 0)) || 0,
-            qteRealisee: Math.max(0, finiteNum(l.qteRealisee, 0)) || 0,
-            sortOrder: Math.max(0, finiteNum(l.sortOrder, 0)) || 0,
-            ref: sliceCodepoints(l.ref || '', 80),
-            code: sliceCodepoints(l.code || '', 80),
-            remarques: sliceCodepoints(l.remarques || '', 2000),
-            avenantType: sliceCodepoints(l.avenantType || '', 24),
-            updatedAt: serverTimestamp(),
-          };
-          const prevData = existingByLineId.get(l.id);
-          if (
-            isExistingDocUpdateCompatible(
-              prevData,
-              uid,
-              targetProjId,
-              ALLOWED_PC_BUDGET_KEYS
+        try {
+          const liveLineSnap = await getDocs(
+            query(
+              collection(db, 'controllers', uid, 'pcBudgetLines'),
+              where('ownerUid', '==', uid)
             )
-          ) {
-            budgetUpdateOps.push((b) => b.update(ref, payload));
-          } else {
-            if (prevData) budgetPreDeleteOps.push((b) => b.delete(ref));
-            budgetCreateOps.push((b) =>
-              b.set(ref, {
-                ownerUid: uid,
-                projectId: targetProjId,
-                ...payload,
-                createdAt: serverTimestamp(),
-              })
-            );
-          }
-        });
-        await commitSplitBatchActions(
-          budgetUpdateOps,
-          budgetCreateOps,
-          budgetPreDeleteOps
-        );
-        const delLineIds = Array.from(existingLineIds).filter(
-          (id) => !newIds.has(id)
-        );
-        for (let i = 0; i < delLineIds.length; i += 400) {
-          const b = writeBatch(db);
-          delLineIds.slice(i, i + 400).forEach((id) => {
-            b.delete(doc(db, 'controllers', uid, 'pcBudgetLines', id));
+          );
+          const existingByLineId = new Map<string, Record<string, unknown>>();
+          const existingLineIds = new Set<string>();
+          liveLineSnap.docs.forEach((docSnap) => {
+            const data = docSnap.data() as Record<string, unknown>;
+            existingByLineId.set(docSnap.id, data);
+            if (data.projectId === targetProjId) existingLineIds.add(docSnap.id);
           });
-          await b.commit();
+          const newIds = new Set(importedLines.map((l) => l.id));
+          const budgetPreDeleteOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
+          const budgetUpdateOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
+          const budgetCreateOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
+          importedLines.forEach((l) => {
+            const ref = doc(db, 'controllers', uid, 'pcBudgetLines', l.id);
+            const payload = {
+              kind: l.kind,
+              poste: sliceCodepoints(l.poste, 40) || 'P',
+              libelle: sliceCodepoints(l.libelle, 300) || sliceCodepoints(l.poste, 40) || 'P',
+              unite: sliceCodepoints(l.unite || 'fft', 24),
+              qtePrevue: Math.max(0, finiteNum(l.qtePrevue, 0)) || 0,
+              pu: Math.max(0, finiteNum(l.pu, 0)) || 0,
+              qteRealisee: Math.max(0, finiteNum(l.qteRealisee, 0)) || 0,
+              sortOrder: Math.max(0, finiteNum(l.sortOrder, 0)) || 0,
+              ref: sliceCodepoints(l.ref || '', 80),
+              code: sliceCodepoints(l.code || '', 80),
+              remarques: sliceCodepoints(l.remarques || '', 2000),
+              avenantType: sliceCodepoints(l.avenantType || '', 24),
+              updatedAt: serverTimestamp(),
+            };
+            const prevData = existingByLineId.get(l.id);
+            if (
+              isExistingDocUpdateCompatible(
+                prevData,
+                uid,
+                targetProjId,
+                ALLOWED_PC_BUDGET_KEYS
+              )
+            ) {
+              budgetUpdateOps.push((b) => b.update(ref, payload));
+            } else {
+              if (prevData) budgetPreDeleteOps.push((b) => b.delete(ref));
+              budgetCreateOps.push((b) =>
+                b.set(ref, {
+                  ownerUid: uid,
+                  projectId: targetProjId,
+                  ...payload,
+                  createdAt: serverTimestamp(),
+                })
+              );
+            }
+          });
+          await commitSplitBatchActions(
+            budgetUpdateOps,
+            budgetCreateOps,
+            budgetPreDeleteOps,
+            { continueOnSingleError: true, label: 'pcBudgetLines' }
+          );
+          const delLineIds = Array.from(existingLineIds).filter(
+            (id) => !newIds.has(id)
+          );
+          await commitDeleteRefsWithFallback(
+            delLineIds.map((id) => doc(db, 'controllers', uid, 'pcBudgetLines', id)),
+            true
+          );
+        } catch (budgetErr) {
+          console.warn('[B.O.C] Avertissement étape Bordereau 3P :', budgetErr);
+          importWarnings.push('Bordereau 3P');
         }
       }
 
@@ -4427,7 +4608,12 @@ export default function App() {
               cvAvaH: Math.max(0, parsePcNum(t.cvAva?.h, 0)),
             };
           });
-        await handleReplaceProjectTroncons(targetProjId, importedTroncons);
+        try {
+          await handleReplaceProjectTroncons(targetProjId, importedTroncons);
+        } catch (tronconErr) {
+          console.warn('[B.O.C] Avertissement étape Tronçons :', tronconErr);
+          importWarnings.push('Tronçons');
+        }
       }
 
       // Hydrater les EA si présents (y compris tableau vide lors d'une mise à jour)
@@ -4526,66 +4712,73 @@ export default function App() {
           }
         });
 
-        const liveEaSnap = await getDocs(
-          query(
-            collection(db, 'controllers', uid, 'pcEaStatements'),
-            where('ownerUid', '==', uid)
-          )
-        );
-        const existingByEaId = new Map<string, Record<string, unknown>>();
-        const existingEaIds = new Set<string>();
-        liveEaSnap.docs.forEach((docSnap) => {
-          const data = docSnap.data() as Record<string, unknown>;
-          existingByEaId.set(docSnap.id, data);
-          if (data.projectId === targetProjId) existingEaIds.add(docSnap.id);
-        });
-        const newEaIds = new Set(importedEas.map((e) => e.id));
-        const eaPreDeleteOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
-        const eaUpdateOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
-        const eaCreateOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
-        importedEas.forEach((ea) => {
-          const ref = doc(db, 'controllers', uid, 'pcEaStatements', ea.id);
-          const payload = {
-            numero: ea.numero,
-            indice: ea.indice || `EA ${String(ea.numero).padStart(2, '0')}`,
-            date: ea.date,
-            montant: ea.montant,
-            statut: ea.statut,
-            note: ea.note,
-            updatedAt: serverTimestamp(),
-          };
-          const prevData = existingByEaId.get(ea.id);
-          if (
-            isExistingDocUpdateCompatible(
-              prevData,
-              uid,
-              targetProjId,
-              ALLOWED_PC_EA_KEYS
+        try {
+          const liveEaSnap = await getDocs(
+            query(
+              collection(db, 'controllers', uid, 'pcEaStatements'),
+              where('ownerUid', '==', uid)
             )
-          ) {
-            eaUpdateOps.push((b) => b.update(ref, payload));
-          } else {
-            if (prevData) eaPreDeleteOps.push((b) => b.delete(ref));
-            eaCreateOps.push((b) =>
-              b.set(ref, {
-                ownerUid: uid,
-                projectId: targetProjId,
-                ...payload,
-                createdAt: serverTimestamp(),
-              })
-            );
-          }
-        });
-        await commitSplitBatchActions(eaUpdateOps, eaCreateOps, eaPreDeleteOps);
-        const delEaIds = Array.from(existingEaIds).filter(
-          (id) => !newEaIds.has(id)
-        );
-        for (let i = 0; i < delEaIds.length; i += 400) {
-          const b = writeBatch(db);
-          delEaIds.slice(i, i + 400).forEach((id) => {
-            b.delete(doc(db, 'controllers', uid, 'pcEaStatements', id));
+          );
+          const existingByEaId = new Map<string, Record<string, unknown>>();
+          const existingEaIds = new Set<string>();
+          liveEaSnap.docs.forEach((docSnap) => {
+            const data = docSnap.data() as Record<string, unknown>;
+            existingByEaId.set(docSnap.id, data);
+            if (data.projectId === targetProjId) existingEaIds.add(docSnap.id);
           });
-          await b.commit();
+          const newEaIds = new Set(importedEas.map((e) => e.id));
+          const eaPreDeleteOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
+          const eaUpdateOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
+          const eaCreateOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
+          importedEas.forEach((ea) => {
+            const ref = doc(db, 'controllers', uid, 'pcEaStatements', ea.id);
+            const payload = {
+              numero: ea.numero,
+              indice:
+                sliceCodepoints(ea.indice || `EA ${String(ea.numero).padStart(2, '0')}`, 24) ||
+                `EA ${String(ea.numero).padStart(2, '0')}`,
+              date: ea.date,
+              montant: ea.montant,
+              statut: ea.statut,
+              note: sliceCodepoints(ea.note || '', 500),
+              updatedAt: serverTimestamp(),
+            };
+            const prevData = existingByEaId.get(ea.id);
+            if (
+              isExistingDocUpdateCompatible(
+                prevData,
+                uid,
+                targetProjId,
+                ALLOWED_PC_EA_KEYS
+              )
+            ) {
+              eaUpdateOps.push((b) => b.update(ref, payload));
+            } else {
+              if (prevData) eaPreDeleteOps.push((b) => b.delete(ref));
+              eaCreateOps.push((b) =>
+                b.set(ref, {
+                  ownerUid: uid,
+                  projectId: targetProjId,
+                  ...payload,
+                  createdAt: serverTimestamp(),
+                })
+              );
+            }
+          });
+          await commitSplitBatchActions(eaUpdateOps, eaCreateOps, eaPreDeleteOps, {
+            continueOnSingleError: true,
+            label: 'pcEaStatements',
+          });
+          const delEaIds = Array.from(existingEaIds).filter(
+            (id) => !newEaIds.has(id)
+          );
+          await commitDeleteRefsWithFallback(
+            delEaIds.map((id) => doc(db, 'controllers', uid, 'pcEaStatements', id)),
+            true
+          );
+        } catch (eaErr) {
+          console.warn('[B.O.C] Avertissement étape EA :', eaErr);
+          importWarnings.push('Historique EA');
         }
       }
 
@@ -4971,46 +5164,55 @@ export default function App() {
       });
 
       if (hasCarnetPayload) {
-        const presentStateTypes = new Set<PcCarnetState['stateType']>();
-        if (carnetMesurageObj) {
-          if (Array.isArray(carnetMesurageObj.lignesManuelles)) presentStateTypes.add('manual_line');
-          if (carnetMesurageObj.statutsLignes && typeof carnetMesurageObj.statutsLignes === 'object') {
-            presentStateTypes.add('statut_ligne');
+        try {
+          const presentStateTypes = new Set<PcCarnetState['stateType']>();
+          if (carnetMesurageObj) {
+            if (Array.isArray(carnetMesurageObj.lignesManuelles)) presentStateTypes.add('manual_line');
+            if (carnetMesurageObj.statutsLignes && typeof carnetMesurageObj.statutsLignes === 'object') {
+              presentStateTypes.add('statut_ligne');
+            }
+            if (carnetMesurageObj.overrides && typeof carnetMesurageObj.overrides === 'object') {
+              presentStateTypes.add('override');
+            }
+            if (Array.isArray(carnetMesurageObj.cvAutoGeneres)) presentStateTypes.add('cv_auto');
           }
-          if (carnetMesurageObj.overrides && typeof carnetMesurageObj.overrides === 'object') {
-            presentStateTypes.add('override');
+          if (d.configVoirie && typeof d.configVoirie === 'object') presentStateTypes.add('voirie_config');
+          if (d.configDemolition && typeof d.configDemolition === 'object') presentStateTypes.add('demolition_config');
+          if (d.justificationsCumul && typeof d.justificationsCumul === 'object') presentStateTypes.add('justif_cumul');
+          if (d.delais?.observationsOverrides && typeof d.delais.observationsOverrides === 'object') {
+            presentStateTypes.add('observation_override');
           }
-          if (Array.isArray(carnetMesurageObj.cvAutoGeneres)) presentStateTypes.add('cv_auto');
-        }
-        if (d.configVoirie && typeof d.configVoirie === 'object') presentStateTypes.add('voirie_config');
-        if (d.configDemolition && typeof d.configDemolition === 'object') presentStateTypes.add('demolition_config');
-        if (d.justificationsCumul && typeof d.justificationsCumul === 'object') presentStateTypes.add('justif_cumul');
-        if (d.delais?.observationsOverrides && typeof d.delais.observationsOverrides === 'object') {
-          presentStateTypes.add('observation_override');
-        }
-        if (hasEaPayload) presentStateTypes.add('ea_detail');
+          if (hasEaPayload) presentStateTypes.add('ea_detail');
 
-        const liveStateSnap = await getDocs(
-          query(
-            collection(db, 'controllers', uid, 'pcCarnetStates'),
-            where('ownerUid', '==', uid)
-          )
-        );
-        const newStateIds = new Set(importedCarnetStates.map((s) => s.id));
-        if (importedCarnetStates.length > 0) {
-          await handleUpsertCarnetStates(targetProjId, importedCarnetStates);
+          const liveStateSnap = await getDocs(
+            query(
+              collection(db, 'controllers', uid, 'pcCarnetStates'),
+              where('ownerUid', '==', uid)
+            )
+          );
+          const newStateIds = new Set(importedCarnetStates.map((s) => s.id));
+          if (importedCarnetStates.length > 0) {
+            await handleUpsertCarnetStates(targetProjId, importedCarnetStates, {
+              continueOnSingleError: true,
+            });
+          }
+          const delIds = liveStateSnap.docs
+            .filter((docSnap) => {
+              const data = docSnap.data();
+              return (
+                data.projectId === targetProjId &&
+                presentStateTypes.has(data.stateType as PcCarnetState['stateType']) &&
+                !newStateIds.has(docSnap.id)
+              );
+            })
+            .map((docSnap) => docSnap.id);
+          if (delIds.length > 0) {
+            await handleDeleteCarnetStates(delIds, { continueOnSingleError: true });
+          }
+        } catch (carnetErr) {
+          console.warn('[B.O.C] Avertissement étape Carnet/Voirie :', carnetErr);
+          importWarnings.push('Carnet / Voirie');
         }
-        const delIds = liveStateSnap.docs
-          .filter((docSnap) => {
-            const data = docSnap.data();
-            return (
-              data.projectId === targetProjId &&
-              presentStateTypes.has(data.stateType as PcCarnetState['stateType']) &&
-              !newStateIds.has(docSnap.id)
-            );
-          })
-          .map((docSnap) => docSnap.id);
-        if (delIds.length > 0) await handleDeleteCarnetStates(delIds);
       }
 
       // Hydrater les événements de Feuille de Délai & déclencher la cascade prioritaire (Calendrier + JDT)
@@ -5133,130 +5335,106 @@ export default function App() {
           });
         });
 
-        const liveDelSnap = await getDocs(
-          query(
-            collection(db, 'controllers', uid, 'pcDelayEvents'),
-            where('ownerUid', '==', uid)
-          )
-        );
-        const existingByDelId = new Map<string, Record<string, unknown>>();
-        const existingDelIds = new Set<string>();
-        liveDelSnap.docs.forEach((docSnap) => {
-          const data = docSnap.data() as Record<string, unknown>;
-          existingByDelId.set(docSnap.id, data);
-          if (data.projectId === targetProjId) existingDelIds.add(docSnap.id);
-        });
-        const newDelIds = new Set(importedDelayEvents.map((ev) => ev.id));
-
-        const delPreDeleteOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
-        const delUpdateOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
-        const delCreateOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
-        importedDelayEvents.forEach((ev) => {
-          const ref = doc(db, 'controllers', uid, 'pcDelayEvents', ev.id);
-          const payload = {
-            kind: ev.kind,
-            startDate: ev.startDate,
-            endDate: ev.endDate,
-            durationDays: ev.durationDays,
-            unite: ev.unite,
-            motif: sliceCodepoints(ev.motif, 240),
-            observation: sliceCodepoints(ev.observation, 600),
-            updatedAt: serverTimestamp(),
-          };
-          const prevData = existingByDelId.get(ev.id);
-          if (
-            isExistingDocUpdateCompatible(
-              prevData,
-              uid,
-              targetProjId,
-              ALLOWED_PC_DELAY_KEYS
-            )
-          ) {
-            delUpdateOps.push((b) => b.update(ref, payload));
-          } else {
-            if (prevData) delPreDeleteOps.push((b) => b.delete(ref));
-            delCreateOps.push((b) =>
-              b.set(ref, {
-                ownerUid: uid,
-                projectId: targetProjId,
-                ...payload,
-                createdAt: serverTimestamp(),
-              })
-            );
-          }
-        });
-        await commitSplitBatchActions(delUpdateOps, delCreateOps, delPreDeleteOps);
-
-        const delDelayIds = Array.from(existingDelIds).filter(
-          (id) => !newDelIds.has(id)
-        );
-        for (let i = 0; i < delDelayIds.length; i += 400) {
-          const b = writeBatch(db);
-          delDelayIds.slice(i, i + 400).forEach((id) => {
-            b.delete(doc(db, 'controllers', uid, 'pcDelayEvents', id));
-          });
-          await b.commit();
-        }
-
-        cascadeDelayEvents = importedDelayEvents;
-      }
-
-      const cascadeRes = await reconcileProjectPriorityCascade({
-        uid,
-        project: nextProjectData,
-        meta: hydratedMeta,
-        delayEvents:
-          cascadeDelayEvents ??
-          pcDelayEvents.filter((ev) => ev.projectId === targetProjId),
-        budgetLines: hasBudgetPayload
-          ? importedLines
-          : pcBudgetLines.filter((l) => l.projectId === targetProjId),
-        eaStatements: hasEaPayload
-          ? importedEas
-          : pcEaStatements.filter((e) => e.projectId === targetProjId),
-        recalcFinancials: hasBudgetPayload || hasEaPayload,
-      });
-      importedEventsCount +=
-        cascadeRes.calendarUpdated + cascadeRes.jdtUpdated;
-
-      if (Array.isArray(d.mrPostes) && d.mrPostes.length > 0) {
         try {
-          const normalizedMr = d.mrPostes
-            .filter((mp): mp is Record<string, unknown> => Boolean(mp && typeof mp === 'object'))
-            .map((mp) => {
-              const qVal = parsePcNum(mp.quantite ?? mp.qte, 0);
-              const tp = safeStr(mp.typePrix).toUpperCase();
-              const u = safeStr(mp.unite);
-              return {
-                numero: safeStr(mp.numero),
-                code: safeStr(mp.code),
-                chapitre: safeStr(mp.chapitre),
-                typePrix: tp,
-                libelle: safeStr(mp.libelle),
-                unite: u,
-                qte: qVal,
-                quantite: qVal,
-                qteUnitaire: /^(QF|PM)$/i.test(tp) || (qVal === 0 && /^(QF|PM)$/i.test(u)),
-                section: safeStr(mp.section),
-                remarques: safeStr(mp.remarques),
-              };
-            });
-          window.localStorage.setItem(
-            `boc_pc_mr_${targetProjId}`,
-            JSON.stringify({
-              fileName: safeStr(d.metreRecapMeta?.fileName) || 'Métré Récapitulatif (JSON)',
-              postes: normalizedMr,
-            })
+          const liveDelSnap = await getDocs(
+            query(
+              collection(db, 'controllers', uid, 'pcDelayEvents'),
+              where('ownerUid', '==', uid)
+            )
           );
-          window.dispatchEvent(
-            new CustomEvent('boc-mr-updated', { detail: { projectId: targetProjId } })
+          const existingByDelId = new Map<string, Record<string, unknown>>();
+          const existingDelIds = new Set<string>();
+          liveDelSnap.docs.forEach((docSnap) => {
+            const data = docSnap.data() as Record<string, unknown>;
+            existingByDelId.set(docSnap.id, data);
+            if (data.projectId === targetProjId) existingDelIds.add(docSnap.id);
+          });
+          const newDelIds = new Set(importedDelayEvents.map((ev) => ev.id));
+
+          const delPreDeleteOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
+          const delUpdateOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
+          const delCreateOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
+          importedDelayEvents.forEach((ev) => {
+            const ref = doc(db, 'controllers', uid, 'pcDelayEvents', ev.id);
+            const payload = {
+              kind: ev.kind,
+              startDate: ev.startDate,
+              endDate: ev.endDate,
+              durationDays: ev.durationDays,
+              unite: ev.unite,
+              motif: sliceCodepoints(ev.motif, 240),
+              observation: sliceCodepoints(ev.observation, 600),
+              updatedAt: serverTimestamp(),
+            };
+            const prevData = existingByDelId.get(ev.id);
+            if (
+              isExistingDocUpdateCompatible(
+                prevData,
+                uid,
+                targetProjId,
+                ALLOWED_PC_DELAY_KEYS
+              )
+            ) {
+              delUpdateOps.push((b) => b.update(ref, payload));
+            } else {
+              if (prevData) delPreDeleteOps.push((b) => b.delete(ref));
+              delCreateOps.push((b) =>
+                b.set(ref, {
+                  ownerUid: uid,
+                  projectId: targetProjId,
+                  ...payload,
+                  createdAt: serverTimestamp(),
+                })
+              );
+            }
+          });
+          await commitSplitBatchActions(delUpdateOps, delCreateOps, delPreDeleteOps, {
+            continueOnSingleError: true,
+            label: 'pcDelayEvents',
+          });
+
+          const delDelayIds = Array.from(existingDelIds).filter(
+            (id) => !newDelIds.has(id)
           );
-        } catch {
-          // ignore localStorage errors
+          await commitDeleteRefsWithFallback(
+            delDelayIds.map((id) => doc(db, 'controllers', uid, 'pcDelayEvents', id)),
+            true
+          );
+
+          cascadeDelayEvents = importedDelayEvents;
+        } catch (delErr) {
+          console.warn('[B.O.C] Avertissement étape Feuille de délai :', delErr);
+          importWarnings.push('Feuille de délai');
         }
       }
 
-      lastProjectId = targetProjId;
+      let cascadeRes = { calendarUpdated: 0, jdtUpdated: 0, projectUpdated: false };
+      try {
+        cascadeRes = await reconcileProjectPriorityCascade({
+          uid,
+          project: nextProjectData,
+          meta: hydratedMeta,
+          delayEvents:
+            cascadeDelayEvents ??
+            pcDelayEvents.filter((ev) => ev.projectId === targetProjId),
+          budgetLines: hasBudgetPayload
+            ? importedLines
+            : pcBudgetLines.filter((l) => l.projectId === targetProjId),
+          eaStatements: hasEaPayload
+            ? importedEas
+            : pcEaStatements.filter((e) => e.projectId === targetProjId),
+          recalcFinancials: hasBudgetPayload || hasEaPayload,
+        });
+        importedEventsCount +=
+          cascadeRes.calendarUpdated + cascadeRes.jdtUpdated;
+      } catch (cascadeErr) {
+        console.warn('[B.O.C] Avertissement cascade JDT/Calendrier :', cascadeErr);
+        importWarnings.push('Cascade JDT/Calendrier');
+      }
+
+      if (importWarnings.length > 0) {
+        console.warn('[B.O.C] Avertissements import dossier :', importWarnings);
+      }
 
       if (
         existingMatch &&

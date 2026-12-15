@@ -110,18 +110,18 @@ async function fetchAssetBase64(url: string): Promise<string | null> {
 
 async function fetchInasepLogoDataUrl(): Promise<string | null> {
   if (JDT_LOGO_DATA_URL_CACHE !== undefined) return JDT_LOGO_DATA_URL_CACHE;
-  const b64 = await fetchAssetBase64('/assets/inasep-jdt-logo.jpg');
+  const b64 = await fetchAssetBase64(`${import.meta.env.BASE_URL}assets/inasep-jdt-logo.jpg`);
   JDT_LOGO_DATA_URL_CACHE = b64 ? `data:image/jpeg;base64,${b64}` : null;
   return JDT_LOGO_DATA_URL_CACHE;
 }
 
 async function loadJdtPdfFonts(doc: jsPDF): Promise<{ sans: string; mono: string }> {
   const [sansReg, sansBold, sansItal, monoReg, monoBold] = await Promise.all([
-    fetchAssetBase64('/fonts/LiberationSans-Regular.ttf'),
-    fetchAssetBase64('/fonts/LiberationSans-Bold.ttf'),
-    fetchAssetBase64('/fonts/LiberationSans-Italic.ttf'),
-    fetchAssetBase64('/fonts/JetBrainsMono-Regular.ttf'),
-    fetchAssetBase64('/fonts/JetBrainsMono-Bold.ttf'),
+    fetchAssetBase64(`${import.meta.env.BASE_URL}fonts/LiberationSans-Regular.ttf`),
+    fetchAssetBase64(`${import.meta.env.BASE_URL}fonts/LiberationSans-Bold.ttf`),
+    fetchAssetBase64(`${import.meta.env.BASE_URL}fonts/LiberationSans-Italic.ttf`),
+    fetchAssetBase64(`${import.meta.env.BASE_URL}fonts/JetBrainsMono-Regular.ttf`),
+    fetchAssetBase64(`${import.meta.env.BASE_URL}fonts/JetBrainsMono-Bold.ttf`),
   ]);
 
   let sans = 'helvetica';
