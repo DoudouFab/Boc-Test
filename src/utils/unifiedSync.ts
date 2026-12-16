@@ -723,8 +723,8 @@ export async function reconcileProjectPriorityCascade(params: {
     await runBatched(updateOps, 400, `controllers/${uid}/priority-cascade-update`);
   }
   if (createOps.length > 0) {
-    // Chaque création appelle controllerDocExists() + validProjectRef() (= 2 exists() par doc, max 20 par batch)
-    await runBatched(createOps, 5, `controllers/${uid}/priority-cascade-create`);
+    // Chaque création appelle accessControl + controllerDocExists() + validProjectRef() (<= 4 lectures par doc, max 16 par lot)
+    await runBatched(createOps, 4, `controllers/${uid}/priority-cascade-create`);
   }
 
   return {

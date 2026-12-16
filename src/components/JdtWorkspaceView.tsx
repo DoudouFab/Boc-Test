@@ -2648,8 +2648,9 @@ export const JdtWorkspaceView: React.FC<JdtWorkspaceViewProps> = ({
             className="hidden"
             onChange={(e) => {
               if (e.target.files && e.target.files.length > 0) {
-                void onImportProjectControlerFile(e.target.files);
+                const files = Array.from(e.target.files);
                 e.target.value = '';
+                void onImportProjectControlerFile(files);
               }
             }}
           />

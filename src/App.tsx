@@ -409,14 +409,15 @@ const commitSplitBatchActions = async (
 
   if (preDeleteOps.length > 0) await runBatchList(preDeleteOps, 400, 1);
   if (updateOps.length > 0) await runBatchList(updateOps, 400, 1);
-  if (createOps.length > 0) await runBatchList(createOps, 5, 6);
+  if (createOps.length > 0) await runBatchList(createOps, 4, 5);
   return failedSingles;
 };
 
 const commitDeleteRefsWithFallback = async (
   refs: Array<ReturnType<typeof doc>>,
   continueOnSingleError = false
-) => {
+): Promise<number> => {
+  let failedDeletes = 0;
   for (let i = 0; i < refs.length; i += 400) {
     const chunk = refs.slice(i, i + 400);
     const b = writeBatch(db);
@@ -428,11 +429,14 @@ const commitDeleteRefsWithFallback = async (
         try {
           await deleteDoc(ref);
         } catch (err) {
+          failedDeletes += 1;
           if (!continueOnSingleError) throw err;
+          console.error('[B.O.C] Suppression document ignorée :', ref.path, err);
         }
       }
     }
   }
+  return failedDeletes;
 };
 
 const VALID_JDT_SPECIAL_TYPES: readonly JdtSpecialType[] = [
@@ -510,11 +514,11 @@ export default function App() {
     Number(allowedApps.inasep) +
     Number(allowedApps.sitesnap);
 
-  const showNotice = (msg: string) => {
+  const showNotice = (msg: string, durationMs = 3500) => {
     setNotice(msg);
     setTimeout(() => {
       setNotice((curr) => (curr === msg ? null : curr));
-    }, 3500);
+    }, durationMs);
   };
 
   const buildBackupJson = () => {
@@ -2619,8 +2623,8 @@ export default function App() {
     projectId: string,
     states: PcCarnetState[],
     options?: { continueOnSingleError?: boolean }
-  ) => {
-    if (states.length === 0) return;
+  ): Promise<number> => {
+    if (states.length === 0) return 0;
     const path = `controllers/${uid}/pcCarnetStates`;
     try {
       const liveSnap = await getDocs(
@@ -2668,29 +2672,31 @@ export default function App() {
           );
         }
       });
-      await commitSplitBatchActions(updateOps, createOps, preDeleteOps, {
+      return await commitSplitBatchActions(updateOps, createOps, preDeleteOps, {
         continueOnSingleError: options?.continueOnSingleError,
         label: 'pcCarnetStates',
       });
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
+      return 0;
     }
   };
 
   const handleDeleteCarnetStates = async (
     ids: string[],
     options?: { continueOnSingleError?: boolean }
-  ) => {
-    if (ids.length === 0) return;
+  ): Promise<number> => {
+    if (ids.length === 0) return 0;
     const path = `controllers/${uid}/pcCarnetStates`;
     try {
       const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
-      await commitDeleteRefsWithFallback(
+      return await commitDeleteRefsWithFallback(
         uniqueIds.map((id) => doc(db, 'controllers', uid, 'pcCarnetStates', id)),
         options?.continueOnSingleError
       );
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, path);
+      return 0;
     }
   };
 
@@ -3667,6 +3673,14 @@ export default function App() {
     events: number;
     recognized: boolean;
     lastProjectId?: string;
+    warnings: string[];
+    stats: {
+      budget: number;
+      troncons: number;
+      ea: number;
+      carnet: number;
+      delais: number;
+    };
   }> => {
     type PcLineItem = {
       id?: string;
@@ -3913,6 +3927,14 @@ export default function App() {
     let importedEventsCount = 0;
     let recognized = false;
     let lastProjectId: string | undefined;
+    const allWarnings: string[] = [];
+    const syncStats = {
+      budget: 0,
+      troncons: 0,
+      ea: 0,
+      carnet: 0,
+      delais: 0,
+    };
     const knownProjects: Project[] = [...projects];
 
     const pcCalendarDocs: Array<{
@@ -4503,7 +4525,7 @@ export default function App() {
               );
             }
           });
-          await commitSplitBatchActions(
+          const failedBudget = await commitSplitBatchActions(
             budgetUpdateOps,
             budgetCreateOps,
             budgetPreDeleteOps,
@@ -4512,10 +4534,14 @@ export default function App() {
           const delLineIds = Array.from(existingLineIds).filter(
             (id) => !newIds.has(id)
           );
-          await commitDeleteRefsWithFallback(
+          const failedBudgetDel = await commitDeleteRefsWithFallback(
             delLineIds.map((id) => doc(db, 'controllers', uid, 'pcBudgetLines', id)),
             true
           );
+          if (failedBudget > 0 || failedBudgetDel > 0) {
+            importWarnings.push(`Bordereau 3P (${failedBudget + failedBudgetDel} élément(s))`);
+          }
+          syncStats.budget += Math.max(0, importedLines.length - failedBudget);
         } catch (budgetErr) {
           console.warn('[B.O.C] Avertissement étape Bordereau 3P :', budgetErr);
           importWarnings.push('Bordereau 3P');
@@ -4610,6 +4636,7 @@ export default function App() {
           });
         try {
           await handleReplaceProjectTroncons(targetProjId, importedTroncons);
+          syncStats.troncons += importedTroncons.length;
         } catch (tronconErr) {
           console.warn('[B.O.C] Avertissement étape Tronçons :', tronconErr);
           importWarnings.push('Tronçons');
@@ -4765,17 +4792,21 @@ export default function App() {
               );
             }
           });
-          await commitSplitBatchActions(eaUpdateOps, eaCreateOps, eaPreDeleteOps, {
+          const failedEa = await commitSplitBatchActions(eaUpdateOps, eaCreateOps, eaPreDeleteOps, {
             continueOnSingleError: true,
             label: 'pcEaStatements',
           });
           const delEaIds = Array.from(existingEaIds).filter(
             (id) => !newEaIds.has(id)
           );
-          await commitDeleteRefsWithFallback(
+          const failedEaDel = await commitDeleteRefsWithFallback(
             delEaIds.map((id) => doc(db, 'controllers', uid, 'pcEaStatements', id)),
             true
           );
+          if (failedEa > 0 || failedEaDel > 0) {
+            importWarnings.push(`Historique EA (${failedEa + failedEaDel} élément(s))`);
+          }
+          syncStats.ea += Math.max(0, importedEas.length - failedEa);
         } catch (eaErr) {
           console.warn('[B.O.C] Avertissement étape EA :', eaErr);
           importWarnings.push('Historique EA');
@@ -4808,7 +4839,7 @@ export default function App() {
         id: sanitizeFirestoreId(`pccs-${targetProjId}-${idSuffix}`, 'pccs'),
         projectId: targetProjId,
         stateType,
-        key: key.slice(0, 140) || 'state',
+        key: sliceCodepoints(key.trim(), 140) || 'state',
         posteId: '',
         libelle: '',
         unite: '',
@@ -5191,10 +5222,15 @@ export default function App() {
             )
           );
           const newStateIds = new Set(importedCarnetStates.map((s) => s.id));
+          let failedCarnetUpsert = 0;
           if (importedCarnetStates.length > 0) {
-            await handleUpsertCarnetStates(targetProjId, importedCarnetStates, {
-              continueOnSingleError: true,
-            });
+            failedCarnetUpsert = await handleUpsertCarnetStates(
+              targetProjId,
+              importedCarnetStates,
+              {
+                continueOnSingleError: true,
+              }
+            );
           }
           const delIds = liveStateSnap.docs
             .filter((docSnap) => {
@@ -5206,9 +5242,18 @@ export default function App() {
               );
             })
             .map((docSnap) => docSnap.id);
+          let failedCarnetDel = 0;
           if (delIds.length > 0) {
-            await handleDeleteCarnetStates(delIds, { continueOnSingleError: true });
+            failedCarnetDel = await handleDeleteCarnetStates(delIds, {
+              continueOnSingleError: true,
+            });
           }
+          if (failedCarnetUpsert > 0 || failedCarnetDel > 0) {
+            importWarnings.push(
+              `Carnet / Voirie (${failedCarnetUpsert + failedCarnetDel} état(s))`
+            );
+          }
+          syncStats.carnet += Math.max(0, importedCarnetStates.length - failedCarnetUpsert);
         } catch (carnetErr) {
           console.warn('[B.O.C] Avertissement étape Carnet/Voirie :', carnetErr);
           importWarnings.push('Carnet / Voirie');
@@ -5388,7 +5433,7 @@ export default function App() {
               );
             }
           });
-          await commitSplitBatchActions(delUpdateOps, delCreateOps, delPreDeleteOps, {
+          const failedDel = await commitSplitBatchActions(delUpdateOps, delCreateOps, delPreDeleteOps, {
             continueOnSingleError: true,
             label: 'pcDelayEvents',
           });
@@ -5396,10 +5441,14 @@ export default function App() {
           const delDelayIds = Array.from(existingDelIds).filter(
             (id) => !newDelIds.has(id)
           );
-          await commitDeleteRefsWithFallback(
+          const failedDelRem = await commitDeleteRefsWithFallback(
             delDelayIds.map((id) => doc(db, 'controllers', uid, 'pcDelayEvents', id)),
             true
           );
+          if (failedDel > 0 || failedDelRem > 0) {
+            importWarnings.push(`Feuille de délai (${failedDel + failedDelRem} événement(s))`);
+          }
+          syncStats.delais += Math.max(0, importedDelayEvents.length - failedDel);
 
           cascadeDelayEvents = importedDelayEvents;
         } catch (delErr) {
@@ -5434,6 +5483,7 @@ export default function App() {
 
       if (importWarnings.length > 0) {
         console.warn('[B.O.C] Avertissements import dossier :', importWarnings);
+        allWarnings.push(...importWarnings);
       }
 
       if (
@@ -5668,13 +5718,21 @@ export default function App() {
       }
     }
 
-    if (
-      !opts?.manual &&
-      (createdProjectsCount > 0 || updatedProjectsCount > 0 || importedEventsCount > 0)
-    ) {
-      showNotice(
-        `Sync Project-Controler : ${createdProjectsCount} créé(s), ${updatedProjectsCount} mis à jour, ${importedEventsCount} intempérie(s)/JC.`
-      );
+    if (!opts?.manual) {
+      if (allWarnings.length > 0) {
+        showNotice(
+          `Import partiel Project-Controler (${Array.from(new Set(allWarnings)).join(', ')}).`,
+          8000
+        );
+      } else if (
+        createdProjectsCount > 0 ||
+        updatedProjectsCount > 0 ||
+        importedEventsCount > 0
+      ) {
+        showNotice(
+          `Sync Project-Controler : ${createdProjectsCount} créé(s), ${updatedProjectsCount} mis à jour, ${importedEventsCount} intempérie(s)/JC.`
+        );
+      }
     }
 
     return {
@@ -5683,6 +5741,8 @@ export default function App() {
       events: importedEventsCount,
       recognized,
       lastProjectId,
+      warnings: Array.from(new Set(allWarnings)),
+      stats: syncStats,
     };
   };
 
@@ -5706,6 +5766,8 @@ export default function App() {
       fileOrFiles instanceof File ? [fileOrFiles] : Array.from(fileOrFiles);
     if (files.length === 0) return null;
 
+    showNotice('Import Project-Controler en cours...', 20000);
+
     let importedProjId: string | null = null;
     await enqueueSync(async () => {
       let totalCreated = 0;
@@ -5714,6 +5776,8 @@ export default function App() {
       let anyRecognized = false;
       let parseErrors = 0;
       let syncErrorMsg: string | null = null;
+      const warningsAcc: string[] = [];
+      const statsAcc = { budget: 0, troncons: 0, ea: 0, carnet: 0, delais: 0 };
 
       for (const file of files) {
         let parsed: unknown;
@@ -5732,6 +5796,12 @@ export default function App() {
           totalCreated += res.created;
           totalUpdated += res.updated;
           totalEvents += res.events;
+          statsAcc.budget += res.stats.budget;
+          statsAcc.troncons += res.stats.troncons;
+          statsAcc.ea += res.stats.ea;
+          statsAcc.carnet += res.stats.carnet;
+          statsAcc.delais += res.stats.delais;
+          if (res.warnings.length > 0) warningsAcc.push(...res.warnings);
           if (res.lastProjectId) importedProjId = res.lastProjectId;
           if (res.recognized) anyRecognized = true;
         } catch (err) {
@@ -5744,18 +5814,32 @@ export default function App() {
       }
 
       if (syncErrorMsg) {
-        showNotice(`Erreur mise à jour chantier (${syncErrorMsg}).`);
+        showNotice(`Erreur mise à jour chantier (${syncErrorMsg}).`, 8000);
       } else if (parseErrors === files.length) {
-        showNotice('Fichier JSON Project-Controler invalide ou illisible.');
+        showNotice('Fichier JSON Project-Controler invalide ou illisible.', 6000);
       } else if (!anyRecognized) {
         showNotice(
-          'Format JSON non reconnu : utilisez un fichier exporté depuis Project-Controler.'
+          'Format JSON non reconnu : utilisez un fichier exporté depuis Project-Controler.',
+          6000
+        );
+      } else if (warningsAcc.length > 0) {
+        showNotice(
+          `Import partiel — échec sur : ${Array.from(new Set(warningsAcc)).join(', ')}.`,
+          9000
         );
       } else if (totalCreated === 0 && totalUpdated === 0 && totalEvents === 0) {
-        showNotice('Chantier déjà présent et à jour dans B.O.C.');
+        showNotice('Chantier déjà présent et à jour dans B.O.C.', 4500);
       } else {
+        const parts: string[] = [];
+        if (statsAcc.budget > 0) parts.push(`${statsAcc.budget} postes`);
+        if (statsAcc.troncons > 0) parts.push(`${statsAcc.troncons} tronçons`);
+        if (statsAcc.carnet > 0) parts.push(`${statsAcc.carnet} états carnet`);
+        if (statsAcc.ea > 0) parts.push(`${statsAcc.ea} EA`);
+        if (statsAcc.delais > 0) parts.push(`${statsAcc.delais} délais`);
+        const detail = parts.length > 0 ? ` (${parts.join(', ')})` : '';
         showNotice(
-          `Import Project-Controler : ${totalCreated} chantier(s) créé(s), ${totalUpdated} mis à jour, ${totalEvents} intempérie(s)/JC.`
+          `Import Project-Controler : ${totalCreated} créé(s), ${totalUpdated} mis à jour${detail}.`,
+          6000
         );
       }
     });
@@ -7225,7 +7309,14 @@ export default function App() {
 
             <div className="flex items-center gap-2 sm:gap-3 shrink-0">
               {notice && (
-                <span className="hidden md:inline text-xs font-semibold text-emerald-700 whitespace-nowrap">
+                <span
+                  title={notice}
+                  className={`hidden md:inline max-w-md truncate text-xs font-semibold whitespace-nowrap ${
+                    /^(Erreur|Import partiel|Fichier JSON|Format JSON)/i.test(notice)
+                      ? 'text-amber-700'
+                      : 'text-emerald-700'
+                  }`}
+                >
                   {notice}
                 </span>
               )}
@@ -7259,7 +7350,13 @@ export default function App() {
             }
           >
             {notice && !liveAppId && (
-              <div className="md:hidden mb-4 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-semibold text-emerald-800">
+              <div
+                className={`md:hidden mb-4 rounded-xl border px-3.5 py-2.5 text-xs font-semibold ${
+                  /^(Erreur|Import partiel|Fichier JSON|Format JSON)/i.test(notice)
+                    ? 'border-amber-200 bg-amber-50 text-amber-900'
+                    : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                }`}
+              >
                 {notice}
               </div>
             )}
@@ -7427,8 +7524,12 @@ export default function App() {
                     onUpsertTroncon={handleUpsertTroncon}
                     onDeleteTroncon={handleDeleteTroncon}
                     onReplaceProjectTroncons={handleReplaceProjectTroncons}
-                    onUpsertCarnetStates={handleUpsertCarnetStates}
-                    onDeleteCarnetStates={handleDeleteCarnetStates}
+                    onUpsertCarnetStates={async (projectId, states) => {
+                      await handleUpsertCarnetStates(projectId, states);
+                    }}
+                    onDeleteCarnetStates={async (ids) => {
+                      await handleDeleteCarnetStates(ids);
+                    }}
                     onUpsertMeasurement={handleUpsertMeasurement}
                     onDeleteMeasurement={handleDeleteMeasurement}
                     onUpsertEaStatement={handleUpsertEaStatement}

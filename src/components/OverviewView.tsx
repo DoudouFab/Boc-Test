@@ -462,10 +462,10 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               multiple
               accept=".json,application/json"
               onChange={async (e) => {
-                const files = e.target.files;
-                if (files && files.length > 0) {
-                  await onImportProjectControlerFile(files);
+                if (e.target.files && e.target.files.length > 0) {
+                  const files = Array.from(e.target.files);
                   if (syncFileRef.current) syncFileRef.current.value = '';
+                  await onImportProjectControlerFile(files);
                   if (showProjectForm && !editingProject) {
                     setShowProjectForm(false);
                   }

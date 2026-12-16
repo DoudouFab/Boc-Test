@@ -1951,8 +1951,9 @@ export const ProjectControlerWorkspaceView: React.FC<ProjectControlerWorkspaceVi
               className="hidden"
               onChange={(e) => {
                 if (e.target.files && e.target.files.length > 0) {
-                  void handleSmartImportFiles(e.target.files);
+                  const files = Array.from(e.target.files);
                   e.target.value = '';
+                  void handleSmartImportFiles(files);
                 }
               }}
             />
@@ -8255,8 +8256,9 @@ export const ProjectControlerWorkspaceView: React.FC<ProjectControlerWorkspaceVi
               className="hidden"
               onChange={(e) => {
                 if (e.target.files && e.target.files.length > 0) {
-                  void handleSmartImportFiles(e.target.files);
+                  const files = Array.from(e.target.files);
                   e.target.value = '';
+                  void handleSmartImportFiles(files);
                 }
               }}
             />

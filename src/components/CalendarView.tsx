@@ -640,10 +640,10 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   };
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files || files.length === 0) return;
-    await onImportProjectControlerFile(files);
+    if (!e.target.files || e.target.files.length === 0) return;
+    const files = Array.from(e.target.files);
     if (fileInputRef.current) fileInputRef.current.value = '';
+    await onImportProjectControlerFile(files);
   };
 
   const toggleInviteRecipient = (email: string) => {
