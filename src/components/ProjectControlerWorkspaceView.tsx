@@ -132,7 +132,7 @@ import {
   getBocStorageReport,
   parseProjectArchivePayload,
 } from '../utils/pcArchiveExport';
-import { isWalloonHolidayDate } from '../utils/walloonHolidays';
+import { getWalloonHolidayByDate } from '../utils/walloonHolidays';
 import { QualiroutesModal } from './pc/QualiroutesModal';
 import { RapprochementMrModal } from './pc/RapprochementMrModal';
 import { InspectionCetModal } from './pc/InspectionCetModal';
@@ -169,7 +169,8 @@ interface ProjectControlerWorkspaceViewProps {
   ) => Promise<string | null | void>;
   onSaveDossierMeta: (
     projectId: string,
-    meta: Omit<PcDossierMeta, 'id' | 'projectId'>
+    meta: Omit<PcDossierMeta, 'id' | 'projectId'>,
+    options?: { silent?: boolean; skipCascade?: boolean }
   ) => Promise<void>;
   onUpsertBudgetLine: (
     line: Omit<PcBudgetLine, 'id'> & { id?: string }
@@ -186,7 +187,7 @@ interface ProjectControlerWorkspaceViewProps {
   onReplaceProjectTroncons: (
     projectId: string,
     troncons: PcTroncon[]
-  ) => Promise<void>;
+  ) => Promise<number | void>;
   onUpsertCarnetStates: (
     projectId: string,
     states: PcCarnetState[]
@@ -406,8 +407,16 @@ export const ProjectControlerWorkspaceView: React.FC<ProjectControlerWorkspaceVi
 
   const lastAppliedFocusRef = useRef<string | null>(initialFocusProjectId || null);
   const lastAppliedSelectedRef = useRef<string>(selectedProjectId);
+  const pendingImportedIdRef = useRef<string | null>(null);
 
   useEffect(() => {
+    if (
+      pendingImportedIdRef.current &&
+      projects.some((p) => p.id === pendingImportedIdRef.current)
+    ) {
+      pendingImportedIdRef.current = null;
+    }
+
     if (!initialFocusProjectId) {
       lastAppliedFocusRef.current = null;
     } else if (
@@ -434,7 +443,11 @@ export const ProjectControlerWorkspaceView: React.FC<ProjectControlerWorkspaceVi
       lastAppliedSelectedRef.current = 'all';
     }
 
-    if (!projects.some((p) => p.id === activeProjectId) && projects[0]) {
+    if (
+      !pendingImportedIdRef.current &&
+      !projects.some((p) => p.id === activeProjectId) &&
+      projects[0]
+    ) {
       setActiveProjectId(projects[0].id);
     }
   }, [initialFocusProjectId, selectedProjectId, projects, activeProjectId]);
@@ -599,7 +612,7 @@ export const ProjectControlerWorkspaceView: React.FC<ProjectControlerWorkspaceVi
       const curMeta = pcDossiersRef.current.find((d) => d.projectId === pid);
       if (!curProject) return;
 
-      const saveMeta = async () => {
+      const saveMeta = async (metaOpts?: { silent?: boolean; skipCascade?: boolean }) => {
         const nextName = (next.infosAdministratives.intitule || curProject.name).trim();
         const nextCode = (next.infosAdministratives.marche || curProject.code).trim();
         const nextCommune = (next.infosAdministratives.lieu || curProject.commune).trim();
@@ -618,34 +631,38 @@ export const ProjectControlerWorkspaceView: React.FC<ProjectControlerWorkspaceVi
             { silent: true }
           );
         }
-        await onSaveDossierMeta(pid, {
-          entrepriseNom: next.infosAdministratives.entrepreneur || '',
-          entrepriseAdresse: next.infosAdministratives.entrepriseAdresse || '',
-          adresseChantier: next.infosAdministratives.adresseChantier || '',
-          preposeSurveillance: next.infosAdministratives.controleur || '',
-          horaireDebut: next.infosAdministratives.horaireDebut || '07:30',
-          horaireFin: next.infosAdministratives.horaireFin || '16:00',
-          osDate: next.delais.os || '',
-          baseDelai: Number(next.delais.base) || 0,
-          uniteDelai: next.delais.unite || 'JO',
-          dateMes: next.delais.dateMes || '',
-          tvaRate: curMeta?.tvaRate ?? 21,
-          notesAdmin: next.infosAdministratives.notes || '',
-          references: curMeta?.references || '',
-          pseudo: next.pseudo || curMeta?.pseudo || '',
-          mo: next.infosAdministratives.mo || 'I.N.A.S.E.P.',
-          auteur: next.infosAdministratives.auteur || 'I.N.A.S.E.P.',
-          controleur: next.infosAdministratives.controleur || '',
-          jdtStatus: curMeta?.jdtStatus || 'active',
-          standbySince: curMeta?.standbySince || '',
-          closedAt: curMeta?.closedAt || '',
-          mesDuree: Number(next.delais.mesDuree) || 0,
-          mesUnite: next.delais.mesUnite || 'JO',
-          finCalendrier: next.delais.finCalendrier || '',
-          compteurTroncons: next.compteurTroncons || 0,
-          ordreTroncons: next.ordreTroncons || 0,
-          standbyPeriods: curMeta?.standbyPeriods || [],
-        });
+        await onSaveDossierMeta(
+          pid,
+          {
+            entrepriseNom: next.infosAdministratives.entrepreneur || '',
+            entrepriseAdresse: next.infosAdministratives.entrepriseAdresse || '',
+            adresseChantier: next.infosAdministratives.adresseChantier || '',
+            preposeSurveillance: next.infosAdministratives.controleur || '',
+            horaireDebut: next.infosAdministratives.horaireDebut || '07:30',
+            horaireFin: next.infosAdministratives.horaireFin || '16:00',
+            osDate: next.delais.os || '',
+            baseDelai: Number(next.delais.base) || 0,
+            uniteDelai: next.delais.unite || 'JO',
+            dateMes: next.delais.dateMes || '',
+            tvaRate: curMeta?.tvaRate ?? 21,
+            notesAdmin: next.infosAdministratives.notes || '',
+            references: curMeta?.references || '',
+            pseudo: next.pseudo || curMeta?.pseudo || '',
+            mo: next.infosAdministratives.mo || 'I.N.A.S.E.P.',
+            auteur: next.infosAdministratives.auteur || 'I.N.A.S.E.P.',
+            controleur: next.infosAdministratives.controleur || '',
+            jdtStatus: curMeta?.jdtStatus || 'active',
+            standbySince: curMeta?.standbySince || '',
+            closedAt: curMeta?.closedAt || '',
+            mesDuree: Number(next.delais.mesDuree) || 0,
+            mesUnite: next.delais.mesUnite || 'JO',
+            finCalendrier: next.delais.finCalendrier || '',
+            compteurTroncons: next.compteurTroncons || 0,
+            ordreTroncons: next.ordreTroncons || 0,
+            standbyPeriods: curMeta?.standbyPeriods || [],
+          },
+          metaOpts
+        );
       };
 
       const syncLiveKpis = async () => {
@@ -766,9 +783,19 @@ export const ProjectControlerWorkspaceView: React.FC<ProjectControlerWorkspaceVi
       };
 
       const saveTroncons = async () => {
-        const mapped = next.tronconsEgout.map((t, idx) =>
-          mapPcTronconV2ToFirestore(pid, t, idx)
-        );
+        const usedIds = new Set<string>();
+        const mapped = next.tronconsEgout.map((t, idx) => {
+          const item = mapPcTronconV2ToFirestore(pid, t, idx);
+          let cand = item.id;
+          let suffix = 2;
+          while (usedIds.has(cand)) {
+            const tag = `-${suffix}`;
+            cand = `${item.id.slice(0, 128 - tag.length)}${tag}`;
+            suffix += 1;
+          }
+          usedIds.add(cand);
+          return cand === item.id ? item : { ...item, id: cand };
+        });
         await onReplaceProjectTroncons(pid, mapped);
       };
 
@@ -872,7 +899,7 @@ export const ProjectControlerWorkspaceView: React.FC<ProjectControlerWorkspaceVi
             endDate: '',
             durationDays: dur,
             unite: c.unite === 'JC' ? 'JC' : 'JO',
-            motif: c.motif || 'Prolongation de délai',
+            motif: c.motif || c.libelle || 'Prolongation de délai',
             observation: '',
           });
         });
@@ -924,13 +951,29 @@ export const ProjectControlerWorkspaceView: React.FC<ProjectControlerWorkspaceVi
       if (kind === 'troncons' || kind === 'all') {
         await saveTroncons();
         if (kind === 'troncons') {
-          await saveMeta();
+          if (
+            (curMeta?.compteurTroncons ?? 0) !== (next.compteurTroncons || 0) ||
+            (curMeta?.ordreTroncons ?? 0) !== (next.ordreTroncons || 0)
+          ) {
+            await saveMeta({ silent: true, skipCascade: true });
+          }
           await syncLiveKpis();
         }
       }
       if (kind === 'carnet' || kind === 'all') await saveCarnet();
       if (kind === 'delais') {
-        await saveMeta();
+        const delayMetaChanged =
+          !curMeta ||
+          (curMeta.osDate || '') !== (next.delais.os || '') ||
+          (Number(curMeta.baseDelai) || 0) !== (Number(next.delais.base) || 0) ||
+          (curMeta.uniteDelai || 'JO') !== (next.delais.unite || 'JO') ||
+          (curMeta.dateMes || '') !== (next.delais.dateMes || '') ||
+          (Number(curMeta.mesDuree) || 0) !== (Number(next.delais.mesDuree) || 0) ||
+          (curMeta.mesUnite || 'JO') !== (next.delais.mesUnite || 'JO') ||
+          (curMeta.finCalendrier || '') !== (next.delais.finCalendrier || '');
+        if (delayMetaChanged) {
+          await saveMeta({ silent: true, skipCascade: true });
+        }
         await saveCarnet();
         await saveDelais();
       } else if (kind === 'all') {
@@ -1290,16 +1333,31 @@ export const ProjectControlerWorkspaceView: React.FC<ProjectControlerWorkspaceVi
   const lastTronconInitPidRef = useRef<string>('');
   useEffect(() => {
     if (!activeProject || !v2) return;
-    if (lastTronconInitPidRef.current === activeProject.id) return;
-    lastTronconInitPidRef.current = activeProject.id;
     const tronconsList = v2.tronconsEgout || [];
-    let c = (v2.compteurTroncons || tronconsList.length || 0) + 1;
-    while (tronconsList.some((x) => x.ref === `L${c}`)) c++;
-    setEditingTronconRef(null);
-    setTronconForm(
-      createEmptyTronconForm(`L${c}`, (v2.ordreTroncons || tronconsList.length) + 1)
-    );
-  }, [activeProject, v2]);
+    const computeNext = () => {
+      let c = Math.max(v2.compteurTroncons || 0, tronconsList.length) + 1;
+      while (tronconsList.some((x) => x.ref === `L${c}`)) c++;
+      const ord = Math.max(v2.ordreTroncons || 0, tronconsList.length) + 1;
+      return { ref: `L${c}`, ord };
+    };
+    if (lastTronconInitPidRef.current !== activeProject.id) {
+      lastTronconInitPidRef.current = activeProject.id;
+      const { ref, ord } = computeNext();
+      setEditingTronconRef(null);
+      setTronconForm(createEmptyTronconForm(ref, ord));
+      return;
+    }
+    if (
+      !editingTronconRef &&
+      !tronconForm.de.trim() &&
+      !tronconForm.a.trim() &&
+      !tronconForm.long &&
+      tronconsList.some((x) => x.ref === tronconForm.ref)
+    ) {
+      const { ref, ord } = computeNext();
+      setTronconForm(createEmptyTronconForm(ref, ord));
+    }
+  }, [activeProject, v2, editingTronconRef, tronconForm.de, tronconForm.a, tronconForm.long, tronconForm.ref]);
   const [layerModal, setLayerModal] = useState<{
     open: boolean;
     kind: 'voirie' | 'demolition';
@@ -1465,7 +1523,6 @@ export const ProjectControlerWorkspaceView: React.FC<ProjectControlerWorkspaceVi
     window.addEventListener('boc-mr-updated', handleMrEvent);
     setSelectedTronconRefs([]);
     setEditingTronconRef(null);
-    setTronconForm(createEmptyTronconForm('L1', 1));
     setPosteDrafts({});
     setQteDrafts({});
     return () => {
@@ -1755,6 +1812,7 @@ export const ProjectControlerWorkspaceView: React.FC<ProjectControlerWorkspaceVi
               if (restoredId) {
                 localDirtyUntilRef.current = 0;
                 clearPendingTimersForProject(restoredId);
+                pendingImportedIdRef.current = restoredId;
                 lastAppliedSelectedRef.current = restoredId;
                 onClearFocusProject?.();
                 setUndoStack([]);
@@ -1783,6 +1841,7 @@ export const ProjectControlerWorkspaceView: React.FC<ProjectControlerWorkspaceVi
         if (typeof importedId === 'string' && importedId) {
           localDirtyUntilRef.current = 0;
           clearPendingTimersForProject(importedId);
+          pendingImportedIdRef.current = importedId;
           lastAppliedSelectedRef.current = importedId;
           onClearFocusProject?.();
           try {
@@ -7588,6 +7647,10 @@ export const ProjectControlerWorkspaceView: React.FC<ProjectControlerWorkspaceVi
                         type="button"
                         onClick={() => {
                           if (!newArretDebut) return;
+                          if (newArretReprise && newArretReprise < newArretDebut) {
+                            onNotify?.('La date de reprise doit être postérieure ou égale à la date de suspension.');
+                            return;
+                          }
                           updateV2(
                             (prev) => ({
                               ...prev,
@@ -7869,7 +7932,7 @@ export const ProjectControlerWorkspaceView: React.FC<ProjectControlerWorkspaceVi
                               const dow = d.getDay();
                               const isWe = dow === 0 || dow === 6;
                               const mark = dl.joursMarques[iso] || '';
-                              const walloonLabel = isWalloonHolidayDate(iso);
+                              const walloonLabel = getWalloonHolidayByDate(iso)?.name || '';
                               const isArret = comp.estEnArret(d);
                               const isMes = Boolean(
                                 comp.dateMes && !Number.isNaN(comp.dateMes.getTime()) && d >= comp.dateMes

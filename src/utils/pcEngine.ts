@@ -190,6 +190,7 @@ export interface PcDelaiCompl {
   duree?: number;
   unite: PcDelayUnit;
   motif?: string;
+  libelle?: string;
 }
 
 export interface PcDelaiArret {
@@ -2147,8 +2148,10 @@ export function computeDelaySheetTable(
     arrets.some((a) => {
       if (!a.dateDebut) return false;
       const start = new Date(`${a.dateDebut}T00:00:00`);
+      if (Number.isNaN(start.getTime())) return false;
       if (a.dateReprise) {
         const rep = new Date(`${a.dateReprise}T00:00:00`);
+        if (Number.isNaN(rep.getTime())) return false;
         return d >= start && d < rep;
       }
       return d >= start && d <= today;
@@ -2456,10 +2459,11 @@ export function buildInasepDelaySheetHtml(data: PcProjectV2): string {
 
   const summaryHtml = totRowHtml + drestHtml;
   const summaryH = 5.3 + drestCount * 6.2;
+  const baseUrl = import.meta.env?.BASE_URL || '/';
   const logoSrc =
     typeof window !== 'undefined'
-      ? new URL(`${import.meta.env.BASE_URL}assets/inasep-logo.png`, document.baseURI || window.location.href).href
-      : `${import.meta.env.BASE_URL}assets/inasep-logo.png`;
+      ? new URL(`${baseUrl}assets/inasep-logo.png`, document.baseURI || window.location.href).href
+      : `${baseUrl}assets/inasep-logo.png`;
 
   const hdrRight = `<div class="hdr-r"><img src="${escHtml(logoSrc)}" alt="INASEP"><span class="nom">Intercommunale Namuroise de Services Publics</span><span class="sub">S.C.R.L – Association de Communes</span><span class="sub">Parc industriel | Rue des Viaux 1b | 5100 Naninne</span><span class="sub">Tél. : 081 40 75 11 | Fax : 081 40 75 75</span><span class="sub">www.inasep.be | info@inasep.be</span></div>`;
   const hdrLeft = `<div class="hdr-l"><div class="admin-row"><span class="lbl">Maître d’ouvrage :</span><span class="val">${escHtml(info.mo || 'I.N.A.S.E.P.')}</span></div><div class="admin-row"><span class="lbl">Auteur de projet :</span><span class="val">${escHtml(info.auteur || 'I.N.A.S.E.P.')}</span></div><div class="admin-row"><span class="lbl">Travaux de :</span><span class="val">${escHtml(info.intitule || data.nomProjet || '')}</span></div><div class="admin-row"><span class="lbl">Entrepreneur :</span><span class="val">${escHtml(info.entrepreneur || '')}</span></div><div class="admin-row"><span class="lbl">N° de marché :</span><span class="val">${escHtml(info.marche || '')}</span></div><div class="admin-row"><span class="lbl">Lieu des travaux :</span><span class="val">${escHtml(info.lieu || '')}</span></div></div>`;
@@ -2468,7 +2472,7 @@ export function buildInasepDelaySheetHtml(data: PcProjectV2): string {
   let prolRows = 0;
   const prolSum = { JO: 0, JC: 0 };
   (dl.delaisCompl || []).forEach((c) => {
-    const val = Number(c.duree ?? c.valeur) || 0;
+    const val = Number(c.valeur ?? c.duree) || 0;
     const u: PcDelayUnit = c.unite === 'JC' ? 'JC' : 'JO';
     prolSum[u] += val;
   });
@@ -3076,8 +3080,10 @@ export function buildPcProjectV2FromFirestore(params: {
     } else if (ev.startDate) {
       const start = new Date(`${ev.startDate}T00:00:00`);
       const end = new Date(`${(ev.endDate || ev.startDate)}T00:00:00`);
-      for (let d = new Date(start), guard = 0; d <= end && guard < 365; d.setDate(d.getDate() + 1), guard++) {
-        joursMarques[formatIsoYmd(d)] = ev.kind;
+      if (!Number.isNaN(start.getTime()) && !Number.isNaN(end.getTime())) {
+        for (let d = new Date(start), guard = 0; d <= end && guard < 365; d.setDate(d.getDate() + 1), guard++) {
+          joursMarques[formatIsoYmd(d)] = ev.kind;
+        }
       }
     }
   }
@@ -3135,13 +3141,18 @@ export function mapPcTronconV2ToFirestore(
   t: PcTronconV2,
   idx: number
 ): PcTroncon {
-  const cleanRef = String(t.ref || `L${idx + 1}`).replace(/[^a-zA-Z0-9_-]/g, '');
-  const id = `pctr-${projectId}-${idx}-${cleanRef}`.slice(0, 128) || `pctr-${idx}`;
+  const safeRef = String(t.ref || `L${idx + 1}`).trim().slice(0, 40) || `L${idx + 1}`;
+  const cleanRef = safeRef.replace(/[^a-zA-Z0-9_-]/g, '');
+  const safeProj = String(projectId || 'proj').replace(/[^a-zA-Z0-9_-]/g, '-');
+  const id = `pctr-${safeProj}-${cleanRef || idx}`.slice(0, 128) || `pctr-${idx}`;
   return {
     id,
     projectId,
-    ref: String(t.ref || `L${idx + 1}`).trim().slice(0, 40) || `L${idx + 1}`,
-    ordreEncodage: typeof t.ordreEncodage === 'number' && Number.isFinite(t.ordreEncodage) ? t.ordreEncodage : idx + 1,
+    ref: safeRef,
+    ordreEncodage:
+      typeof t.ordreEncodage === 'number' && Number.isFinite(t.ordreEncodage)
+        ? Math.max(0, Math.min(100000, Math.round(t.ordreEncodage)))
+        : Math.max(0, Math.min(100000, idx + 1)),
     de: t.de || '',
     a: t.a || '',
     long: Number(t.long) || 0,

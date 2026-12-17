@@ -106,7 +106,7 @@ import {
   reconcileProjectPriorityCascade,
   sanitizeFirestoreId,
 } from './utils/unifiedSync';
-import { normalizeTimeStr } from './utils/jdtHelpers';
+import { addDaysIsoLocal, normalizeTimeStr } from './utils/jdtHelpers';
 import type { BocArchiveBundleV2 } from './utils/pcArchiveExport';
 
 const LEGACY_BROKEN_PROJECT_CONTROLER_URL =
@@ -353,23 +353,43 @@ const isExistingDocUpdateCompatible = (
 ): boolean => {
   if (!data) return false;
   if (data.ownerUid !== uid || data.projectId !== projectId) return false;
-  if (!data.createdAt) return false;
+  const createdAt = data.createdAt as
+    | { seconds?: unknown; toDate?: unknown }
+    | undefined;
+  const hasValidCreatedAt =
+    typeof createdAt?.seconds === 'number' ||
+    typeof createdAt?.toDate === 'function';
+  if (!hasValidCreatedAt) return false;
   return Object.keys(data).every((k) => allowedKeys.has(k));
 };
 
+type SplitBatchOp =
+  | ((b: ReturnType<typeof writeBatch>) => void)
+  | {
+      id?: string;
+      write: (b: ReturnType<typeof writeBatch>) => void;
+      recover?: () => Promise<void>;
+    };
+
 const commitSplitBatchActions = async (
-  updateOps: Array<(b: ReturnType<typeof writeBatch>) => void>,
-  createOps: Array<(b: ReturnType<typeof writeBatch>) => void>,
-  preDeleteOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [],
-  opts?: { continueOnSingleError?: boolean; label?: string }
+  updateOps: SplitBatchOp[],
+  createOps: SplitBatchOp[],
+  preDeleteOps: SplitBatchOp[] = [],
+  opts?: {
+    continueOnSingleError?: boolean;
+    label?: string;
+    onFailedId?: (id: string) => void;
+  }
 ): Promise<number> => {
   let failedSingles = 0;
+  const toFn = (op: SplitBatchOp) =>
+    typeof op === 'function' ? op : op.write;
   const runBatchList = async (
-    ops: Array<(b: ReturnType<typeof writeBatch>) => void>,
+    ops: SplitBatchOp[],
     chunkSize: number,
     waveSize: number
   ) => {
-    const chunks: Array<Array<(b: ReturnType<typeof writeBatch>) => void>> = [];
+    const chunks: SplitBatchOp[][] = [];
     for (let i = 0; i < ops.length; i += chunkSize) {
       chunks.push(ops.slice(i, i + chunkSize));
     }
@@ -377,7 +397,7 @@ const commitSplitBatchActions = async (
       await Promise.all(
         chunks.slice(w, w + waveSize).map(async (chunk) => {
           const b = writeBatch(db);
-          chunk.forEach((fn) => fn(b));
+          chunk.forEach((op) => toFn(op)(b));
           try {
             await b.commit();
           } catch (batchErr) {
@@ -385,18 +405,28 @@ const commitSplitBatchActions = async (
               `[B.O.C] Lot ${opts?.label || 'batch'} (${chunk.length} ops) rejeté, récupération doc par doc :`,
               batchErr
             );
-            for (const fn of chunk) {
+            for (const op of chunk) {
+              const opId = typeof op === 'function' ? undefined : op.id;
               try {
                 const sb = writeBatch(db);
-                fn(sb);
+                toFn(op)(sb);
                 await sb.commit();
               } catch (singleErr) {
+                if (typeof op !== 'function' && op.recover) {
+                  try {
+                    await op.recover();
+                    continue;
+                  } catch (recoverErr) {
+                    singleErr = recoverErr;
+                  }
+                }
                 failedSingles += 1;
+                if (opId) opts?.onFailedId?.(opId);
                 if (!opts?.continueOnSingleError) {
                   throw singleErr;
                 }
                 console.error(
-                  `[B.O.C] Document ignoré (${opts?.label || 'batch'}) :`,
+                  `[B.O.C] Document ignoré (${opts?.label || 'batch'}${opId ? ` · ${opId}` : ''}) :`,
                   singleErr
                 );
               }
@@ -407,8 +437,8 @@ const commitSplitBatchActions = async (
     }
   };
 
-  if (preDeleteOps.length > 0) await runBatchList(preDeleteOps, 400, 1);
-  if (updateOps.length > 0) await runBatchList(updateOps, 400, 1);
+  if (preDeleteOps.length > 0) await runBatchList(preDeleteOps, 8, 4);
+  if (updateOps.length > 0) await runBatchList(updateOps, 8, 4);
   if (createOps.length > 0) await runBatchList(createOps, 4, 5);
   return failedSingles;
 };
@@ -496,6 +526,8 @@ export default function App() {
   const syncPayloadRef = useRef<(raw: unknown) => Promise<void>>(async () => {});
   const syncLockRef = useRef<Promise<void>>(Promise.resolve());
   const liveIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const latestMetaByProjRef = useRef<Map<string, PcDossierMeta>>(new Map());
+  const activeAuthUidRef = useRef<string | null>(null);
 
   const userEmailNormalized = normalizeAccessEmail(user?.email);
   const isAuthorizedUser = Boolean(
@@ -601,6 +633,7 @@ export default function App() {
       setAuthReady(true);
 
       if (!nextUser) {
+        activeAuthUidRef.current = null;
         setAccessChecked(false);
         setOwnAccessEntry(null);
         setAccessEntries([]);
@@ -622,9 +655,13 @@ export default function App() {
         return;
       }
 
-      setLoadingProfile(true);
-      setProfileError(null);
-      setAccessChecked(false);
+      const isSameUid = activeAuthUidRef.current === nextUser.uid;
+      activeAuthUidRef.current = nextUser.uid;
+      if (!isSameUid) {
+        setLoadingProfile(true);
+        setProfileError(null);
+        setAccessChecked(false);
+      }
       const uid = nextUser.uid;
       const normalizedEmail = normalizeAccessEmail(nextUser.email);
       const isRoot = isRootAdminEmail(normalizedEmail);
@@ -914,7 +951,10 @@ export default function App() {
   ]);
 
   useEffect(() => {
-    if (!authReady || !user || !accessChecked || !isAuthorizedUser) return;
+    if (!authReady || !user || !accessChecked || !isAuthorizedUser) {
+      latestMetaByProjRef.current.clear();
+      return;
+    }
     const uid = user.uid;
 
     const unsubProfile = onSnapshot(
@@ -1107,57 +1147,57 @@ export default function App() {
         where('ownerUid', '==', uid)
       ),
       (snap) => {
-        setPcDossiers(
-          snap.docs.map((d) => {
-            const raw = d.data();
-            const rawPeriods = Array.isArray(raw.standbyPeriods)
-              ? (raw.standbyPeriods as Array<Record<string, unknown>>).map((sp) => ({
-                  id: String(sp.id || ''),
-                  kind: (sp.kind === 'jc' ? 'jc' : 'standby') as 'jc' | 'standby',
-                  startDate: String(sp.startDate || ''),
-                  endDate: String(sp.endDate || ''),
-                  resumeDate: String(sp.resumeDate || ''),
-                  note: String(sp.note || ''),
-                }))
-              : [];
-            return {
-              id: d.id,
-              projectId: String(raw.projectId || d.id),
-              entrepriseNom: String(raw.entrepriseNom || ''),
-              entrepriseAdresse: String(raw.entrepriseAdresse || ''),
-              adresseChantier: String(raw.adresseChantier || ''),
-              preposeSurveillance: String(raw.preposeSurveillance || ''),
-              horaireDebut: String(raw.horaireDebut || '07:30'),
-              horaireFin: String(raw.horaireFin || '16:00'),
-              osDate: String(raw.osDate || ''),
-              baseDelai: Number(raw.baseDelai) || 0,
-              uniteDelai: raw.uniteDelai === 'JC' ? 'JC' : 'JO',
-              dateMes: String(raw.dateMes || ''),
-              tvaRate: typeof raw.tvaRate === 'number' ? raw.tvaRate : 21,
-              notesAdmin: String(raw.notesAdmin || ''),
-              references: typeof raw.references === 'string' ? raw.references : '',
-              pseudo: typeof raw.pseudo === 'string' ? raw.pseudo : '',
-              mo: typeof raw.mo === 'string' ? raw.mo : '',
-              auteur: typeof raw.auteur === 'string' ? raw.auteur : '',
-              controleur: typeof raw.controleur === 'string' ? raw.controleur : '',
-              jdtStatus: (
-                raw.jdtStatus === 'standby' || raw.jdtStatus === 'archived'
-                  ? raw.jdtStatus
-                  : 'active'
-              ) as JdtChantierStatus,
-              standbySince: typeof raw.standbySince === 'string' ? raw.standbySince : '',
-              closedAt: typeof raw.closedAt === 'string' ? raw.closedAt : '',
-              mesDuree: typeof raw.mesDuree === 'number' ? raw.mesDuree : 0,
-              mesUnite: raw.mesUnite === 'JC' ? 'JC' : 'JO',
-              finCalendrier: typeof raw.finCalendrier === 'string' ? raw.finCalendrier : '',
-              compteurTroncons:
-                typeof raw.compteurTroncons === 'number' ? raw.compteurTroncons : 0,
-              ordreTroncons:
-                typeof raw.ordreTroncons === 'number' ? raw.ordreTroncons : 0,
-              standbyPeriods: rawPeriods,
-            };
-          })
-        );
+        const mappedDossiers: PcDossierMeta[] = snap.docs.map((d) => {
+          const raw = d.data();
+          const rawPeriods = Array.isArray(raw.standbyPeriods)
+            ? (raw.standbyPeriods as Array<Record<string, unknown>>).map((sp) => ({
+                id: String(sp.id || ''),
+                kind: (sp.kind === 'jc' ? 'jc' : 'standby') as 'jc' | 'standby',
+                startDate: String(sp.startDate || ''),
+                endDate: String(sp.endDate || ''),
+                resumeDate: String(sp.resumeDate || ''),
+                note: String(sp.note || ''),
+              }))
+            : [];
+          return {
+            id: d.id,
+            projectId: String(raw.projectId || d.id),
+            entrepriseNom: String(raw.entrepriseNom || ''),
+            entrepriseAdresse: String(raw.entrepriseAdresse || ''),
+            adresseChantier: String(raw.adresseChantier || ''),
+            preposeSurveillance: String(raw.preposeSurveillance || ''),
+            horaireDebut: String(raw.horaireDebut || '07:30'),
+            horaireFin: String(raw.horaireFin || '16:00'),
+            osDate: String(raw.osDate || ''),
+            baseDelai: Number(raw.baseDelai) || 0,
+            uniteDelai: raw.uniteDelai === 'JC' ? 'JC' : 'JO',
+            dateMes: String(raw.dateMes || ''),
+            tvaRate: typeof raw.tvaRate === 'number' ? raw.tvaRate : 21,
+            notesAdmin: String(raw.notesAdmin || ''),
+            references: typeof raw.references === 'string' ? raw.references : '',
+            pseudo: typeof raw.pseudo === 'string' ? raw.pseudo : '',
+            mo: typeof raw.mo === 'string' ? raw.mo : '',
+            auteur: typeof raw.auteur === 'string' ? raw.auteur : '',
+            controleur: typeof raw.controleur === 'string' ? raw.controleur : '',
+            jdtStatus: (
+              raw.jdtStatus === 'standby' || raw.jdtStatus === 'archived'
+                ? raw.jdtStatus
+                : 'active'
+            ) as JdtChantierStatus,
+            standbySince: typeof raw.standbySince === 'string' ? raw.standbySince : '',
+            closedAt: typeof raw.closedAt === 'string' ? raw.closedAt : '',
+            mesDuree: typeof raw.mesDuree === 'number' ? raw.mesDuree : 0,
+            mesUnite: raw.mesUnite === 'JC' ? 'JC' : 'JO',
+            finCalendrier: typeof raw.finCalendrier === 'string' ? raw.finCalendrier : '',
+            compteurTroncons:
+              typeof raw.compteurTroncons === 'number' ? raw.compteurTroncons : 0,
+            ordreTroncons:
+              typeof raw.ordreTroncons === 'number' ? raw.ordreTroncons : 0,
+            standbyPeriods: rawPeriods,
+          };
+        });
+        mappedDossiers.forEach((m) => latestMetaByProjRef.current.set(m.projectId, m));
+        setPcDossiers(mappedDossiers);
       },
       (error) =>
         handleFirestoreError(
@@ -1998,6 +2038,7 @@ export default function App() {
   };
 
   // --- Handlers natifs Project-Controler & Mes JDT + Cascade Prioritaire ---
+
   const triggerCascadeForProject = async (
     targetProject: Project,
     overrides?: {
@@ -2010,6 +2051,7 @@ export default function App() {
   ) => {
     const meta =
       overrides?.meta ??
+      latestMetaByProjRef.current.get(targetProject.id) ??
       pcDossiers.find((d) => d.projectId === targetProject.id);
     const delayEvents =
       overrides?.delayEvents ??
@@ -2034,7 +2076,8 @@ export default function App() {
 
   const handleSaveDossierMeta = async (
     projectId: string,
-    meta: Omit<PcDossierMeta, 'id' | 'projectId'>
+    meta: Omit<PcDossierMeta, 'id' | 'projectId'>,
+    options?: { silent?: boolean; skipCascade?: boolean }
   ) => {
     const safeProjectId = sanitizeFirestoreId(projectId, 'proj');
     const path = `controllers/${uid}/pcDossiers/${safeProjectId}`;
@@ -2147,13 +2190,16 @@ export default function App() {
           createdAt: serverTimestamp(),
         });
       }
+      latestMetaByProjRef.current.set(safeProjectId, fullMeta);
       const proj = projects.find((p) => p.id === safeProjectId || p.id === projectId);
-      if (proj) {
+      if (proj && !options?.skipCascade) {
         await enqueueSync(() =>
           triggerCascadeForProject(proj, { meta: fullMeta })
         );
       }
-      showNotice('Dossier synchronisé.');
+      if (!options?.silent) {
+        showNotice('Dossier synchronisé.');
+      }
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
     }
@@ -2466,10 +2512,32 @@ export default function App() {
     }
   };
 
+  const areTronconPayloadsEqual = (
+    prevData: Record<string, unknown> | undefined,
+    payload: ReturnType<typeof toTronconPayload>
+  ): boolean => {
+    if (!prevData) return false;
+    for (const [key, nextVal] of Object.entries(payload)) {
+      if (key === 'updatedAt') continue;
+      const prevVal = prevData[key];
+      if (nextVal === null) {
+        if (prevVal !== null && prevVal !== undefined) return false;
+      } else if (typeof nextVal === 'number') {
+        if (typeof prevVal !== 'number' || Math.abs(prevVal - nextVal) > 1e-9) {
+          return false;
+        }
+      } else if (prevVal !== nextVal) {
+        return false;
+      }
+    }
+    return true;
+  };
+
   const handleReplaceProjectTroncons = async (
     projectId: string,
-    troncons: PcTroncon[]
-  ) => {
+    troncons: PcTroncon[],
+    options?: { continueOnSingleError?: boolean }
+  ): Promise<number> => {
     const path = `controllers/${uid}/pcTroncons`;
     try {
       await ensureControllerProfileExists();
@@ -2486,15 +2554,20 @@ export default function App() {
         existingById.set(d.id, data);
         if (data.projectId === projectId) projectExistingIds.add(d.id);
       });
+      const safeProj = sanitizeFirestoreId(projectId, 'proj');
       const usedTronconIds = new Set<string>();
-      const normalizedTroncons = troncons.map((t, idx) => ({
-        ...t,
-        id: dedupeDocId(usedTronconIds, t.id || `pctr-${projectId}-${idx}`, 'pctr'),
-      }));
+      const normalizedTroncons = troncons.map((t, idx) => {
+        const cleanRef = String(t.ref || `L${idx + 1}`).replace(/[^a-zA-Z0-9_-]/g, '');
+        const fallbackId = `pctr-${safeProj}-${cleanRef || idx}`;
+        return {
+          ...t,
+          id: dedupeDocId(usedTronconIds, t.id || fallbackId, 'pctr'),
+        };
+      });
       const newIds = new Set(normalizedTroncons.map((t) => t.id));
-      const preDeleteOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
-      const updateOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
-      const createOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
+      const preDeleteOps: SplitBatchOp[] = [];
+      const updateOps: SplitBatchOp[] = [];
+      const createOps: SplitBatchOp[] = [];
       const trackedOps: Array<{
         id: string;
         ref: ReturnType<typeof doc>;
@@ -2506,34 +2579,63 @@ export default function App() {
         const ref = doc(db, 'controllers', uid, 'pcTroncons', t.id);
         const payload = toTronconPayload(t);
         const prevData = existingById.get(t.id);
-        if (
-          isExistingDocUpdateCompatible(
-            prevData,
-            uid,
+        const compatible = isExistingDocUpdateCompatible(
+          prevData,
+          uid,
+          projectId,
+          ALLOWED_PC_TRONCON_KEYS
+        );
+        if (compatible && areTronconPayloadsEqual(prevData, payload)) {
+          return;
+        }
+        const recoverAsReplace = async () => {
+          await deleteDoc(ref).catch(() => {});
+          await setDoc(ref, {
+            ownerUid: uid,
             projectId,
-            ALLOWED_PC_TRONCON_KEYS
-          )
-        ) {
-          updateOps.push((b) => b.update(ref, payload));
+            ...payload,
+            createdAt: serverTimestamp(),
+          });
+        };
+        if (compatible) {
+          updateOps.push({
+            id: t.id,
+            write: (b) => b.update(ref, payload),
+            recover: recoverAsReplace,
+          });
           trackedOps.push({ id: t.id, ref, mode: 'update', payload });
         } else {
           if (prevData) {
-            preDeleteOps.push((b) => b.delete(ref));
+            preDeleteOps.push({ id: t.id, write: (b) => b.delete(ref) });
           }
-          createOps.push((b) =>
-            b.set(ref, {
-              ownerUid: uid,
-              projectId,
-              ...payload,
-              createdAt: serverTimestamp(),
-            })
-          );
+          createOps.push({
+            id: t.id,
+            write: (b) =>
+              b.set(ref, {
+                ownerUid: uid,
+                projectId,
+                ...payload,
+                createdAt: serverTimestamp(),
+              }),
+            recover: recoverAsReplace,
+          });
           trackedOps.push({ id: t.id, ref, mode: 'create', payload });
         }
       });
 
+      const failedIds = new Set<string>();
+      let failedCount = 0;
       try {
-        await commitSplitBatchActions(updateOps, createOps, preDeleteOps);
+        failedCount = await commitSplitBatchActions(
+          updateOps,
+          createOps,
+          preDeleteOps,
+          {
+            continueOnSingleError: options?.continueOnSingleError,
+            label: 'pcTroncons',
+            onFailedId: (id) => failedIds.add(id),
+          }
+        );
       } catch (batchErr) {
         console.warn(
           '[B.O.C] Lot pcTroncons rejeté, bascule en récupération doc par doc :',
@@ -2563,29 +2665,43 @@ export default function App() {
               });
             }
           } catch (itemErr) {
+            failedCount += 1;
+            failedIds.add(op.id);
             console.error('[B.O.C] Échec tronçon individuel :', {
               id: op.id,
               projectId,
               mode: op.mode,
               payload: op.payload,
             });
-            handleFirestoreError(itemErr, OperationType.WRITE, `${path}/${op.id}`);
+            if (!options?.continueOnSingleError) {
+              handleFirestoreError(itemErr, OperationType.WRITE, `${path}/${op.id}`);
+            }
           }
         }
       }
 
-      const dels = Array.from(projectExistingIds)
-        .filter((eid) => !newIds.has(eid))
-        .map((eid) => (b: ReturnType<typeof writeBatch>) =>
-          b.delete(doc(db, 'controllers', uid, 'pcTroncons', eid))
-        );
-      for (let i = 0; i < dels.length; i += 400) {
-        const b = writeBatch(db);
-        dels.slice(i, i + 400).forEach((fn) => fn(b));
-        await b.commit();
-      }
+      const skipWipeOnTotalFailure =
+        normalizedTroncons.length > 0 && failedCount >= normalizedTroncons.length;
+      const dels = skipWipeOnTotalFailure
+        ? []
+        : Array.from(projectExistingIds)
+            .filter((eid) => !newIds.has(eid) && !failedIds.has(eid))
+            .map((eid) => doc(db, 'controllers', uid, 'pcTroncons', eid));
+      const failedDels =
+        dels.length > 0
+          ? await commitDeleteRefsWithFallback(
+              dels,
+              options?.continueOnSingleError
+            )
+          : 0;
+      return failedCount + failedDels;
     } catch (error) {
+      if (options?.continueOnSingleError) {
+        console.warn('[B.O.C] Erreur handleReplaceProjectTroncons :', error);
+        return troncons.length || 1;
+      }
       handleFirestoreError(error, OperationType.WRITE, path);
+      return 0;
     }
   };
 
@@ -3865,10 +3981,13 @@ export default function App() {
         }>;
         arrets?: Array<{
           dateDebut?: string;
+          debut?: string;
           dateReprise?: string;
+          fin?: string;
           motif?: string;
         }>;
       };
+      troncons?: PcProjectData['tronconsEgout'];
     };
 
     const safeStr = (val: unknown): string => {
@@ -3919,6 +4038,8 @@ export default function App() {
             'infosAdministratives' in obj ||
             'delais' in obj ||
             'marche3P' in obj ||
+            'tronconsEgout' in obj ||
+            'troncons' in obj ||
             'historiqueEA' in obj)
       );
 
@@ -3982,11 +4103,19 @@ export default function App() {
       const rawCode = safeStr(d.infosAdministratives?.marche);
       const rawName = safeStr(d.infosAdministratives?.intitule);
 
+      const rawTronconsSource = Array.isArray(d.tronconsEgout)
+        ? d.tronconsEgout
+        : Array.isArray(d.troncons)
+        ? d.troncons
+        : null;
+
       const hasContent =
         Boolean(rawCode) ||
         Boolean(rawName) ||
         Boolean(rawNomProjet) ||
         (Array.isArray(d.marche3P) && d.marche3P.length > 0) ||
+        (Array.isArray(d.avenants) && d.avenants.length > 0) ||
+        (Boolean(rawTronconsSource) && rawTronconsSource!.length > 0) ||
         (Array.isArray(d.historiqueEA) && d.historiqueEA.length > 0) ||
         Boolean(d.delais?.os) ||
         Object.keys(d.delais?.joursMarques ?? {}).length > 0;
@@ -4549,18 +4678,25 @@ export default function App() {
       }
 
       // Hydrater les tronçons Project-Controler V2
-      if (Array.isArray(d.tronconsEgout)) {
+      if (Array.isArray(rawTronconsSource)) {
         const usedImportTronconIds = new Set<string>();
-        const importedTroncons: PcTroncon[] = d.tronconsEgout
+        const safeProjSlug = sanitizeFirestoreId(targetProjId, 'proj');
+        const importedTroncons: PcTroncon[] = rawTronconsSource
           .filter((t): t is NonNullable<typeof t> => Boolean(t && typeof t === 'object'))
           .map((t, idx) => {
             const dnVal = Math.max(0, parsePcNum(t.dn, 300) || 300);
             const rawAmoDint = Math.max(0, parsePcNum(t.cvAmo?.dint, 0));
             const rawAvaDint = Math.max(0, parsePcNum(t.cvAva?.dint, 0));
+            const refStr = (safeStr(t.ref).trim() || `L${idx + 1}`).slice(0, 40) || `L${idx + 1}`;
+            const cleanRef = refStr.replace(/[^a-zA-Z0-9_-]/g, '');
             return {
-              id: dedupeDocId(usedImportTronconIds, `pctr-${targetProjId}-${idx}`, 'pctr'),
+              id: dedupeDocId(
+                usedImportTronconIds,
+                `pctr-${safeProjSlug}-${cleanRef || idx}`,
+                'pctr'
+              ),
               projectId: targetProjId,
-              ref: (safeStr(t.ref).trim() || `L${idx + 1}`).slice(0, 40) || `L${idx + 1}`,
+              ref: refStr,
               ordreEncodage: Math.max(
                 0,
                 Math.min(100000, Math.round(parsePcNum(t.ordreEncodage, idx + 1)))
@@ -4635,8 +4771,15 @@ export default function App() {
             };
           });
         try {
-          await handleReplaceProjectTroncons(targetProjId, importedTroncons);
-          syncStats.troncons += importedTroncons.length;
+          const failedTroncons = await handleReplaceProjectTroncons(
+            targetProjId,
+            importedTroncons,
+            { continueOnSingleError: true }
+          );
+          if (failedTroncons > 0) {
+            importWarnings.push(`Tronçons (${failedTroncons} élément(s))`);
+          }
+          syncStats.troncons += Math.max(0, importedTroncons.length - failedTroncons);
         } catch (tronconErr) {
           console.warn('[B.O.C] Avertissement étape Tronçons :', tronconErr);
           importWarnings.push('Tronçons');
@@ -5288,7 +5431,7 @@ export default function App() {
           );
           if (val <= 0) continue;
           importedDelayEvents.push({
-            id: dedupeDocId(usedDelayEventIds, `impdel-prol-${targetProjId}-${idx}`, 'pcdel'),
+            id: dedupeDocId(usedDelayEventIds, `pcdel-prol-${targetProjId}-${idx}`, 'pcdel'),
             projectId: targetProjId,
             kind: 'prolongation',
             startDate: '',
@@ -5308,19 +5451,26 @@ export default function App() {
           Array.isArray(d.delais.arrets) ? d.delais.arrets : []
         ).entries()) {
           if (!arret || typeof arret !== 'object') continue;
-          const sDate = normalizeDateStr(arret.dateDebut, '');
+          const arretRec = arret as {
+            dateDebut?: string;
+            debut?: string;
+            dateReprise?: string;
+            fin?: string;
+            motif?: string;
+          };
+          const sDate = normalizeDateStr(arretRec.dateDebut ?? arretRec.debut, '');
           if (!sDate) continue;
-          const rawEDate = normalizeDateStr(arret.dateReprise, '');
+          const rawEDate = normalizeDateStr(arretRec.dateReprise ?? arretRec.fin, '');
           const eDate = rawEDate && rawEDate >= sDate ? rawEDate : '';
           importedDelayEvents.push({
-            id: dedupeDocId(usedDelayEventIds, `impdel-arr-${targetProjId}-${idx}`, 'pcdel'),
+            id: dedupeDocId(usedDelayEventIds, `pcdel-arret-${targetProjId}-${idx}`, 'pcdel'),
             projectId: targetProjId,
             kind: 'arret',
             startDate: sDate,
             endDate: eDate,
-            durationDays: 1,
+            durationDays: 0,
             unite: 'JO',
-            motif: (safeStr(arret.motif) || 'Chantier staté (Arrêt)').slice(0, 240),
+            motif: (safeStr(arretRec.motif) || 'Chantier staté (Arrêt)').slice(0, 240),
             observation: '',
           });
         }
@@ -5366,7 +5516,7 @@ export default function App() {
             projectId: targetProjId,
             kind: evKind,
             startDate: dateStr,
-            endDate: dateStr,
+            endDate: evKind === 'arret' ? addDaysIsoLocal(dateStr, 1) : dateStr,
             durationDays: 1,
             unite: 'JO',
             motif,
@@ -5491,7 +5641,7 @@ export default function App() {
         (projectChanged ||
           cascadeRes.projectUpdated ||
           hasBudgetPayload ||
-          Array.isArray(d.tronconsEgout) ||
+          Array.isArray(rawTronconsSource) ||
           hasEaPayload ||
           hasCarnetPayload ||
           Boolean(d.delais))
