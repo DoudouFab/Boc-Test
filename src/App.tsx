@@ -14,6 +14,7 @@ import { onAuthStateChanged, signOut, User } from 'firebase/auth';
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -369,7 +370,13 @@ type SplitBatchOp =
       id?: string;
       write: (b: ReturnType<typeof writeBatch>) => void;
       recover?: () => Promise<void>;
+      debugPayload?: () => unknown;
     };
+
+const getFirestoreErrCode = (err: unknown): string =>
+  err && typeof err === 'object' && 'code' in err
+    ? String((err as { code?: unknown }).code || '')
+    : '';
 
 const commitSplitBatchActions = async (
   updateOps: SplitBatchOp[],
@@ -393,28 +400,58 @@ const commitSplitBatchActions = async (
     for (let i = 0; i < ops.length; i += chunkSize) {
       chunks.push(ops.slice(i, i + chunkSize));
     }
+    let abortedPermissionDenied = false;
+    let totalSucceeded = 0;
+    let totalPermDenied = 0;
+
     for (let w = 0; w < chunks.length; w += waveSize) {
+      if (abortedPermissionDenied) {
+        chunks.slice(w, w + waveSize).forEach((skippedChunk) => {
+          skippedChunk.forEach((op) => {
+            failedSingles += 1;
+            if (typeof op !== 'function' && op.id) opts?.onFailedId?.(op.id);
+          });
+        });
+        continue;
+      }
+
       await Promise.all(
         chunks.slice(w, w + waveSize).map(async (chunk) => {
+          if (abortedPermissionDenied) {
+            chunk.forEach((op) => {
+              failedSingles += 1;
+              if (typeof op !== 'function' && op.id) opts?.onFailedId?.(op.id);
+            });
+            return;
+          }
           const b = writeBatch(db);
           chunk.forEach((op) => toFn(op)(b));
           try {
             await b.commit();
+            totalSucceeded += chunk.length;
           } catch (batchErr) {
             console.warn(
               `[B.O.C] Lot ${opts?.label || 'batch'} (${chunk.length} ops) rejeté, récupération doc par doc :`,
               batchErr
             );
-            for (const op of chunk) {
+            for (let i = 0; i < chunk.length; i += 1) {
+              const op = chunk[i];
               const opId = typeof op === 'function' ? undefined : op.id;
+              if (abortedPermissionDenied) {
+                failedSingles += 1;
+                if (opId) opts?.onFailedId?.(opId);
+                continue;
+              }
               try {
                 const sb = writeBatch(db);
                 toFn(op)(sb);
                 await sb.commit();
+                totalSucceeded += 1;
               } catch (singleErr) {
                 if (typeof op !== 'function' && op.recover) {
                   try {
                     await op.recover();
+                    totalSucceeded += 1;
                     continue;
                   } catch (recoverErr) {
                     singleErr = recoverErr;
@@ -422,13 +459,21 @@ const commitSplitBatchActions = async (
                 }
                 failedSingles += 1;
                 if (opId) opts?.onFailedId?.(opId);
+                const code = getFirestoreErrCode(singleErr);
+                if (code === 'permission-denied') {
+                  totalPermDenied += 1;
+                }
                 if (!opts?.continueOnSingleError) {
                   throw singleErr;
                 }
                 console.error(
                   `[B.O.C] Document ignoré (${opts?.label || 'batch'}${opId ? ` · ${opId}` : ''}) :`,
-                  singleErr
+                  singleErr,
+                  typeof op !== 'function' && op.debugPayload ? op.debugPayload() : undefined
                 );
+                if (totalSucceeded === 0 && totalPermDenied >= 4) {
+                  abortedPermissionDenied = true;
+                }
               }
             }
           }
@@ -437,9 +482,9 @@ const commitSplitBatchActions = async (
     }
   };
 
-  if (preDeleteOps.length > 0) await runBatchList(preDeleteOps, 8, 4);
-  if (updateOps.length > 0) await runBatchList(updateOps, 8, 4);
-  if (createOps.length > 0) await runBatchList(createOps, 4, 5);
+  if (preDeleteOps.length > 0) await runBatchList(preDeleteOps, 8, 2);
+  if (updateOps.length > 0) await runBatchList(updateOps, 8, 2);
+  if (createOps.length > 0) await runBatchList(createOps, 6, 1);
   return failedSingles;
 };
 
@@ -2385,12 +2430,18 @@ export default function App() {
     }
   };
 
-  const toTronconPayload = (t: Omit<PcTroncon, 'id'>) => {
+  const toTronconPayload = (
+    t: Omit<PcTroncon, 'id'>,
+    prevData?: Record<string, unknown>
+  ) => {
     const numPos = (v: unknown, fb = 0) => Math.max(0, finiteNum(v, fb)) || 0;
     const nullablePos = (v: unknown) => {
       if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) return null;
       return v === 0 ? 0 : v;
     };
+    const ltVal = nullablePos(t.lt_force);
+    const inspVal = nullablePos(t.insp_qte);
+    const cetVal = nullablePos(t.cet_qte);
     return {
       ref: sliceCodepoints((t.ref || '').trim(), 40) || 'L1',
       ordreEncodage:
@@ -2416,11 +2467,23 @@ export default function App() {
         Math.max(0, Math.min(100, finiteNum(t.chauxPourcent, 0))) || 0,
       d9000Type: sliceCodepoints(t.d9000Type || '', 40),
       fait: t.fait !== false,
-      lt_force: nullablePos(t.lt_force),
+      ...(ltVal !== null
+        ? { lt_force: ltVal }
+        : prevData && 'lt_force' in prevData
+        ? { lt_force: deleteField() }
+        : {}),
       insp_porter: Boolean(t.insp_porter),
-      insp_qte: nullablePos(t.insp_qte),
+      ...(inspVal !== null
+        ? { insp_qte: inspVal }
+        : prevData && 'insp_qte' in prevData
+        ? { insp_qte: deleteField() }
+        : {}),
       cet_porter: Boolean(t.cet_porter),
-      cet_qte: nullablePos(t.cet_qte),
+      ...(cetVal !== null
+        ? { cet_qte: cetVal }
+        : prevData && 'cet_qte' in prevData
+        ? { cet_qte: deleteField() }
+        : {}),
       cet_porteeA: sliceCodepoints(t.cet_porteeA || '', 32),
       hasRocheux: Boolean(t.hasRocheux),
       rocheuxL: numPos(t.rocheuxL, 0),
@@ -2475,7 +2538,6 @@ export default function App() {
     try {
       const ref = doc(db, 'controllers', uid, 'pcTroncons', id);
       const snap = await getDoc(ref);
-      const payload = toTronconPayload(troncon);
       if (snap.exists()) {
         const snapData = snap.data() as Record<string, unknown>;
         if (
@@ -2486,7 +2548,7 @@ export default function App() {
             ALLOWED_PC_TRONCON_KEYS
           )
         ) {
-          await updateDoc(ref, payload);
+          await updateDoc(ref, toTronconPayload(troncon, snapData));
           return;
         }
         await deleteDoc(ref);
@@ -2495,7 +2557,7 @@ export default function App() {
       await setDoc(ref, {
         ownerUid: uid,
         projectId: troncon.projectId,
-        ...payload,
+        ...toTronconPayload(troncon),
         createdAt: serverTimestamp(),
       });
     } catch (error) {
@@ -2517,12 +2579,34 @@ export default function App() {
     payload: ReturnType<typeof toTronconPayload>
   ): boolean => {
     if (!prevData) return false;
-    for (const [key, nextVal] of Object.entries(payload)) {
-      if (key === 'updatedAt') continue;
+    const optionalNumKeys: Array<'lt_force' | 'insp_qte' | 'cet_qte'> = [
+      'lt_force',
+      'insp_qte',
+      'cet_qte',
+    ];
+    const payloadObj = payload as Record<string, unknown>;
+    for (const key of optionalNumKeys) {
+      const nextVal = payloadObj[key];
       const prevVal = prevData[key];
-      if (nextVal === null) {
-        if (prevVal !== null && prevVal !== undefined) return false;
-      } else if (typeof nextVal === 'number') {
+      if (typeof nextVal === 'number') {
+        if (typeof prevVal !== 'number' || Math.abs(prevVal - nextVal) > 1e-9) {
+          return false;
+        }
+      } else if (prevVal !== null && prevVal !== undefined) {
+        return false;
+      }
+    }
+    for (const [key, nextVal] of Object.entries(payload)) {
+      if (
+        key === 'updatedAt' ||
+        key === 'lt_force' ||
+        key === 'insp_qte' ||
+        key === 'cet_qte'
+      ) {
+        continue;
+      }
+      const prevVal = prevData[key];
+      if (typeof nextVal === 'number') {
         if (typeof prevVal !== 'number' || Math.abs(prevVal - nextVal) > 1e-9) {
           return false;
         }
@@ -2568,16 +2652,9 @@ export default function App() {
       const preDeleteOps: SplitBatchOp[] = [];
       const updateOps: SplitBatchOp[] = [];
       const createOps: SplitBatchOp[] = [];
-      const trackedOps: Array<{
-        id: string;
-        ref: ReturnType<typeof doc>;
-        mode: 'update' | 'create';
-        payload: ReturnType<typeof toTronconPayload>;
-      }> = [];
 
       normalizedTroncons.forEach((t) => {
         const ref = doc(db, 'controllers', uid, 'pcTroncons', t.id);
-        const payload = toTronconPayload(t);
         const prevData = existingById.get(t.id);
         const compatible = isExistingDocUpdateCompatible(
           prevData,
@@ -2585,25 +2662,26 @@ export default function App() {
           projectId,
           ALLOWED_PC_TRONCON_KEYS
         );
-        if (compatible && areTronconPayloadsEqual(prevData, payload)) {
+        const createPayload = toTronconPayload(t);
+        if (compatible && areTronconPayloadsEqual(prevData, createPayload)) {
           return;
         }
-        const recoverAsReplace = async () => {
-          await deleteDoc(ref).catch(() => {});
-          await setDoc(ref, {
-            ownerUid: uid,
-            projectId,
-            ...payload,
-            createdAt: serverTimestamp(),
-          });
-        };
         if (compatible) {
+          const updatePayload = toTronconPayload(t, prevData);
           updateOps.push({
             id: t.id,
-            write: (b) => b.update(ref, payload),
-            recover: recoverAsReplace,
+            write: (b) => b.update(ref, updatePayload),
+            recover: async () => {
+              await deleteDoc(ref).catch(() => {});
+              await setDoc(ref, {
+                ownerUid: uid,
+                projectId,
+                ...createPayload,
+                createdAt: serverTimestamp(),
+              });
+            },
+            debugPayload: () => ({ mode: 'update', projectId, ...updatePayload }),
           });
-          trackedOps.push({ id: t.id, ref, mode: 'update', payload });
         } else {
           if (prevData) {
             preDeleteOps.push({ id: t.id, write: (b) => b.delete(ref) });
@@ -2614,71 +2692,25 @@ export default function App() {
               b.set(ref, {
                 ownerUid: uid,
                 projectId,
-                ...payload,
+                ...createPayload,
                 createdAt: serverTimestamp(),
               }),
-            recover: recoverAsReplace,
+            debugPayload: () => ({ mode: 'create', projectId, ...createPayload }),
           });
-          trackedOps.push({ id: t.id, ref, mode: 'create', payload });
         }
       });
 
       const failedIds = new Set<string>();
-      let failedCount = 0;
-      try {
-        failedCount = await commitSplitBatchActions(
-          updateOps,
-          createOps,
-          preDeleteOps,
-          {
-            continueOnSingleError: options?.continueOnSingleError,
-            label: 'pcTroncons',
-            onFailedId: (id) => failedIds.add(id),
-          }
-        );
-      } catch (batchErr) {
-        console.warn(
-          '[B.O.C] Lot pcTroncons rejeté, bascule en récupération doc par doc :',
-          batchErr
-        );
-        for (const op of trackedOps) {
-          try {
-            if (op.mode === 'update') {
-              try {
-                await updateDoc(op.ref, op.payload);
-              } catch {
-                await deleteDoc(op.ref).catch(() => {});
-                await setDoc(op.ref, {
-                  ownerUid: uid,
-                  projectId,
-                  ...op.payload,
-                  createdAt: serverTimestamp(),
-                });
-              }
-            } else {
-              await deleteDoc(op.ref).catch(() => {});
-              await setDoc(op.ref, {
-                ownerUid: uid,
-                projectId,
-                ...op.payload,
-                createdAt: serverTimestamp(),
-              });
-            }
-          } catch (itemErr) {
-            failedCount += 1;
-            failedIds.add(op.id);
-            console.error('[B.O.C] Échec tronçon individuel :', {
-              id: op.id,
-              projectId,
-              mode: op.mode,
-              payload: op.payload,
-            });
-            if (!options?.continueOnSingleError) {
-              handleFirestoreError(itemErr, OperationType.WRITE, `${path}/${op.id}`);
-            }
-          }
+      const failedCount = await commitSplitBatchActions(
+        updateOps,
+        createOps,
+        preDeleteOps,
+        {
+          continueOnSingleError: options?.continueOnSingleError,
+          label: 'pcTroncons',
+          onFailedId: (id) => failedIds.add(id),
         }
-      }
+      );
 
       const skipWipeOnTotalFailure =
         normalizedTroncons.length > 0 && failedCount >= normalizedTroncons.length;
@@ -6850,7 +6882,9 @@ export default function App() {
       ]);
       const liveDossierIds = new Set(liveDossierSnap.docs.map((d) => d.id));
       const liveBudgetIds = new Set(liveBudgetSnap.docs.map((d) => d.id));
-      const liveTronconIds = new Set(liveTronconSnap.docs.map((d) => d.id));
+      const liveTronconById = new Map(
+        liveTronconSnap.docs.map((d) => [d.id, d.data() as Record<string, unknown>])
+      );
       const liveCarnetIds = new Set(liveCarnetSnap.docs.map((d) => d.id));
       const liveMeasIds = new Set(liveMeasSnap.docs.map((d) => d.id));
       const liveEaIds = new Set(liveEaSnap.docs.map((d) => d.id));
@@ -6986,8 +7020,8 @@ export default function App() {
         if (projectId === 'general') return;
         const id = dedupeDocId(usedTronconIds, sanitizeId(t.id, 'pctr', idx), 'pctr');
         const ref = doc(db, 'controllers', uid, 'pcTroncons', id);
-        const already = liveTronconIds.has(id);
-        const fields = toTronconPayload({
+        const prevData = liveTronconById.get(id);
+        const tronconInput: Omit<PcTroncon, 'id'> = {
           projectId,
           ref: String(t.ref || '').trim() || `L${idx + 1}`,
           ordreEncodage: finiteNum(t.ordreEncodage, idx + 1),
@@ -7031,9 +7065,12 @@ export default function App() {
           cvAmoH: finiteNum(t.cvAmoH, 0),
           cvAvaDint: finiteNum(t.cvAvaDint, 0),
           cvAvaH: finiteNum(t.cvAvaH, 0),
-        });
-        if (already) extraActions.push((b) => b.update(ref, fields));
-        else {
+        };
+        if (prevData) {
+          const fields = toTronconPayload(tronconInput, prevData);
+          extraActions.push((b) => b.update(ref, fields));
+        } else {
+          const fields = toTronconPayload(tronconInput);
           extraActions.push((b) =>
             b.set(ref, {
               ownerUid: uid,
