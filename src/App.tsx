@@ -17,7 +17,9 @@ import {
   deleteField,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
+  getDocsFromServer,
   onSnapshot,
   query,
   serverTimestamp,
@@ -385,10 +387,13 @@ const commitSplitBatchActions = async (
   opts?: {
     continueOnSingleError?: boolean;
     label?: string;
+    createChunkSize?: number;
     onFailedId?: (id: string) => void;
+    onPermissionDeniedDiag?: (id: string) => Promise<unknown>;
   }
 ): Promise<number> => {
   let failedSingles = 0;
+  let loggedPermDiag = false;
   const toFn = (op: SplitBatchOp) =>
     typeof op === 'function' ? op : op.write;
   const runBatchList = async (
@@ -462,6 +467,18 @@ const commitSplitBatchActions = async (
                 const code = getFirestoreErrCode(singleErr);
                 if (code === 'permission-denied') {
                   totalPermDenied += 1;
+                  if (!loggedPermDiag && opId && opts?.onPermissionDeniedDiag) {
+                    loggedPermDiag = true;
+                    try {
+                      const diag = await opts.onPermissionDeniedDiag(opId);
+                      console.error(
+                        `[B.O.C] Diagnostic permission (${opts?.label || 'batch'} · ${opId}) :`,
+                        diag
+                      );
+                    } catch {
+                      // ignore diagnostic fetch errors
+                    }
+                  }
                 }
                 if (!opts?.continueOnSingleError) {
                   throw singleErr;
@@ -484,7 +501,10 @@ const commitSplitBatchActions = async (
 
   if (preDeleteOps.length > 0) await runBatchList(preDeleteOps, 8, 2);
   if (updateOps.length > 0) await runBatchList(updateOps, 8, 2);
-  if (createOps.length > 0) await runBatchList(createOps, 6, 1);
+  if (createOps.length > 0) {
+    const cSize = Math.max(1, opts?.createChunkSize ?? 6);
+    await runBatchList(createOps, cSize, cSize === 1 ? 5 : 1);
+  }
   return failedSingles;
 };
 
@@ -1982,9 +2002,11 @@ export default function App() {
     const safeEa = Math.max(0, finiteNum(proj.eaEnCoursEur, 0));
     try {
       const projRef = doc(db, 'controllers', uid, 'projects', id);
-      if (!isExisting && proj.id) {
-        const snap = await getDoc(projRef);
+      if (proj.id) {
+        const snap = await getDocFromServer(projRef).catch(() => getDoc(projRef));
         isExisting = snap.exists();
+      } else {
+        isExisting = false;
       }
       if (isExisting) {
         await updateDoc(projRef, {
@@ -2508,7 +2530,7 @@ export default function App() {
 
   const ensureControllerProfileExists = async () => {
     const controllerRef = doc(db, 'controllers', uid);
-    const snap = await getDoc(controllerRef);
+    const snap = await getDocFromServer(controllerRef).catch(() => getDoc(controllerRef));
     if (!snap.exists()) {
       const email = user?.email ?? 'controleur@inasep.local';
       const displayName = sliceCodepoints(
@@ -2625,11 +2647,12 @@ export default function App() {
     const path = `controllers/${uid}/pcTroncons`;
     try {
       await ensureControllerProfileExists();
-      const liveSnap = await getDocs(
-        query(
-          collection(db, 'controllers', uid, 'pcTroncons'),
-          where('ownerUid', '==', uid)
-        )
+      const tronconsQuery = query(
+        collection(db, 'controllers', uid, 'pcTroncons'),
+        where('ownerUid', '==', uid)
+      );
+      const liveSnap = await getDocsFromServer(tronconsQuery).catch(() =>
+        getDocs(tronconsQuery)
       );
       const existingById = new Map<string, Record<string, unknown>>();
       const projectExistingIds = new Set<string>();
@@ -2700,6 +2723,34 @@ export default function App() {
         }
       });
 
+      if (createOps.length > 0) {
+        const projRef = doc(db, 'controllers', uid, 'projects', projectId);
+        const projServerSnap = await getDocFromServer(projRef).catch(() =>
+          getDoc(projRef)
+        );
+        if (!projServerSnap.exists()) {
+          const localProj = projects.find((p) => p.id === projectId);
+          await handleUpsertProject(
+            localProj ?? {
+              id: projectId,
+              code: projectId.slice(0, 64),
+              name: projectId.slice(0, 180),
+              commune: 'Chantier',
+              color: PROJECT_COLOR_PALETTE[0].hex,
+              marcheTotalReviseEur: 0,
+              cumulEaValidesEur: 0,
+              eaEnCoursEur: 0,
+              eaEnCoursCoche: false,
+              delaiRestantJours: 0,
+              startDate: '2026-09-01',
+              contractualEndDate: '2027-02-28',
+              estimatedEndDate: '2027-02-28',
+            },
+            { silent: true }
+          );
+        }
+      }
+
       const failedIds = new Set<string>();
       const failedCount = await commitSplitBatchActions(
         updateOps,
@@ -2708,7 +2759,25 @@ export default function App() {
         {
           continueOnSingleError: options?.continueOnSingleError,
           label: 'pcTroncons',
+          createChunkSize: 1,
           onFailedId: (id) => failedIds.add(id),
+          onPermissionDeniedDiag: async (failedDocId) => {
+            const [cSnap, pSnap, tSnap] = await Promise.all([
+              getDocFromServer(doc(db, 'controllers', uid)).catch(() => null),
+              getDocFromServer(doc(db, 'controllers', uid, 'projects', projectId)).catch(() => null),
+              getDocFromServer(doc(db, 'controllers', uid, 'pcTroncons', failedDocId)).catch(() => null),
+            ]);
+            return {
+              uid,
+              authUid: auth.currentUser?.uid || null,
+              emailVerified: auth.currentUser?.emailVerified ?? null,
+              projectId,
+              failedDocId,
+              controllerExistsOnServer: cSnap ? cSnap.exists() : 'err',
+              projectExistsOnServer: pSnap ? pSnap.exists() : 'err',
+              tronconExistsOnServer: tSnap ? tSnap.exists() : 'err',
+            };
+          },
         }
       );
 
@@ -4340,8 +4409,9 @@ export default function App() {
       }
 
       await ensureControllerProfileExists();
-      const projCheckSnap = await getDoc(
-        doc(db, 'controllers', uid, 'projects', targetProjId)
+      const projDocRef = doc(db, 'controllers', uid, 'projects', targetProjId);
+      const projCheckSnap = await getDocFromServer(projDocRef).catch(() =>
+        getDoc(projDocRef)
       );
       if (!projCheckSnap.exists()) {
         const ensuredId = await handleUpsertProject(nextProjectData, {

@@ -251,7 +251,18 @@
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["ownerUid", "projectId", "ref", "ordreEncodage", "long", "fait", "createdAt", "updatedAt"]
+      "required": [
+        "ownerUid", "projectId", "ref", "ordreEncodage", "de", "a", "long",
+        "p_amo", "p_ava", "sf", "fond", "rev", "epExist", "natureTuyau", "dn", "diamExt",
+        "milieu", "remblaiType", "chauxPourcent", "d9000Type", "fait",
+        "insp_porter", "cet_porter", "cet_porteeA",
+        "hasRocheux", "rocheuxL", "rocheuxP",
+        "hasCompact", "compactL", "compactP",
+        "hasRemplacement", "remplacementL", "remplacementP",
+        "hasBlindage", "blindageL", "blindageP",
+        "avecEnrobage", "cvAmoDint", "cvAmoH", "cvAvaDint", "cvAvaH",
+        "createdAt", "updatedAt"
+      ]
     },
     "PcCarnetState": {
       "title": "PcCarnetState",

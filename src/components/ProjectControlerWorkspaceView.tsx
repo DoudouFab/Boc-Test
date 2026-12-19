@@ -1002,9 +1002,12 @@ export const ProjectControlerWorkspaceView: React.FC<ProjectControlerWorkspaceVi
         .then(() => persistV2Delta(targetNext, targetKind, targetPid))
         .catch((err) => {
           console.error('[B.O.C] Erreur persistance Project-Controler :', err);
-          const msg =
+          const rawMsg =
             err instanceof Error ? err.message : 'Erreur de sauvegarde Firestore.';
-          onNotify?.(`Erreur de sauvegarde : ${msg}`);
+          const friendlyMsg = rawMsg.includes('Missing or insufficient permissions')
+            ? 'Permissions Firestore insuffisantes pour enregistrer cette modification.'
+            : rawMsg;
+          onNotify?.(`Erreur de sauvegarde : ${friendlyMsg}`);
         })
         .finally(() => {
           bumpProjBusy(targetPid, -1);
