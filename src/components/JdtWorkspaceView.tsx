@@ -97,7 +97,8 @@ interface JdtWorkspaceViewProps {
   ) => Promise<string | null | void>;
   onSaveDossierMeta: (
     projectId: string,
-    meta: Omit<PcDossierMeta, 'id' | 'projectId'>
+    meta: Omit<PcDossierMeta, 'id' | 'projectId'>,
+    options?: { silent?: boolean; skipCascade?: boolean }
   ) => Promise<void>;
   onDeleteProject: (id: string) => Promise<void>;
   onImportProjectControlerFile: (files: File | FileList | File[]) => Promise<unknown>;
@@ -322,34 +323,38 @@ export const JdtWorkspaceView: React.FC<JdtWorkspaceViewProps> = ({
     const targetId = projectModal.editing?.id || savedId;
     if (targetId) {
       const oldMeta = pcDossiers.find((d) => d.projectId === targetId);
-      await onSaveDossierMeta(targetId, {
-        entrepriseNom: projFormEntrepreneur.trim(),
-        entrepriseAdresse: projFormEntAddr.trim(),
-        adresseChantier: projFormChantierAddr.trim(),
-        preposeSurveillance: oldMeta?.preposeSurveillance || controllerName,
-        horaireDebut: oldMeta?.horaireDebut || '07:30',
-        horaireFin: oldMeta?.horaireFin || '16:00',
-        osDate: projFormOs || oldMeta?.osDate || '',
-        baseDelai: oldMeta?.baseDelai ?? 60,
-        uniteDelai: oldMeta?.uniteDelai || 'JO',
-        dateMes: oldMeta?.dateMes || '',
-        tvaRate: oldMeta?.tvaRate ?? 21,
-        notesAdmin: oldMeta?.notesAdmin || '',
-        references: projFormRefs.trim(),
-        pseudo: projFormPseudo.trim(),
-        mo: oldMeta?.mo || 'I.N.A.S.E.P.',
-        auteur: oldMeta?.auteur || 'I.N.A.S.E.P.',
-        controleur: oldMeta?.controleur || controllerName,
-        jdtStatus: oldMeta?.jdtStatus || 'active',
-        standbySince: oldMeta?.standbySince || '',
-        closedAt: oldMeta?.closedAt || '',
-        mesDuree: oldMeta?.mesDuree ?? 0,
-        mesUnite: oldMeta?.mesUnite || 'JO',
-        finCalendrier: oldMeta?.finCalendrier || '',
-        compteurTroncons: oldMeta?.compteurTroncons ?? 0,
-        ordreTroncons: oldMeta?.ordreTroncons ?? 0,
-        standbyPeriods: oldMeta?.standbyPeriods || [],
-      });
+      await onSaveDossierMeta(
+        targetId,
+        {
+          entrepriseNom: projFormEntrepreneur.trim(),
+          entrepriseAdresse: projFormEntAddr.trim(),
+          adresseChantier: projFormChantierAddr.trim(),
+          preposeSurveillance: oldMeta?.preposeSurveillance || controllerName,
+          horaireDebut: oldMeta?.horaireDebut || '07:30',
+          horaireFin: oldMeta?.horaireFin || '16:00',
+          osDate: projectModal.editing && oldMeta?.osDate ? oldMeta.osDate : projFormOs || '',
+          baseDelai: oldMeta?.baseDelai ?? 60,
+          uniteDelai: oldMeta?.uniteDelai || 'JO',
+          dateMes: oldMeta?.dateMes || '',
+          tvaRate: oldMeta?.tvaRate ?? 21,
+          notesAdmin: oldMeta?.notesAdmin || '',
+          references: projFormRefs.trim(),
+          pseudo: projFormPseudo.trim(),
+          mo: oldMeta?.mo || 'I.N.A.S.E.P.',
+          auteur: oldMeta?.auteur || 'I.N.A.S.E.P.',
+          controleur: oldMeta?.controleur || controllerName,
+          jdtStatus: oldMeta?.jdtStatus || 'active',
+          standbySince: oldMeta?.standbySince || '',
+          closedAt: oldMeta?.closedAt || '',
+          mesDuree: oldMeta?.mesDuree ?? 0,
+          mesUnite: oldMeta?.mesUnite || 'JO',
+          finCalendrier: oldMeta?.finCalendrier || '',
+          compteurTroncons: oldMeta?.compteurTroncons ?? 0,
+          ordreTroncons: oldMeta?.ordreTroncons ?? 0,
+          standbyPeriods: oldMeta?.standbyPeriods || [],
+        },
+        { skipCascade: true }
+      );
     }
     setProjectModal({ open: false });
   };
@@ -485,26 +490,34 @@ export const JdtWorkspaceView: React.FC<JdtWorkspaceViewProps> = ({
         resumeDate: '',
         note: sbNote.trim() || 'Chantier staté',
       };
-      await onSaveDossierMeta(proj.id, {
-        ...baseMeta,
-        jdtStatus: 'standby',
-        standbySince: sbStart,
-        standbyPeriods: [...(baseMeta.standbyPeriods || []), nextPeriod],
-      });
+      await onSaveDossierMeta(
+        proj.id,
+        {
+          ...baseMeta,
+          jdtStatus: 'standby',
+          standbySince: sbStart,
+          standbyPeriods: [...(baseMeta.standbyPeriods || []), nextPeriod],
+        },
+        { skipCascade: true }
+      );
     } else if (standbyModal.mode === 'resume') {
       const updatedPeriods = (baseMeta.standbyPeriods || []).map((p) =>
         p.kind === 'standby' && !p.endDate && !p.resumeDate
           ? { ...p, resumeDate: sbStart, endDate: addDaysIsoLocal(sbStart, -1) }
           : p
       );
-      await onSaveDossierMeta(proj.id, {
-        ...baseMeta,
-        jdtStatus: 'active',
-        standbySince: '',
-        standbyPeriods: updatedPeriods,
-      });
+      await onSaveDossierMeta(
+        proj.id,
+        {
+          ...baseMeta,
+          jdtStatus: 'active',
+          standbySince: '',
+          standbyPeriods: updatedPeriods,
+        },
+        { skipCascade: true }
+      );
     } else {
-      // Congés entreprise (C): 1 période JC + 1 page JDT récapitulative
+      // Congés entreprise (C): 1 période JC + 1 page JDT récapitulative (sens unique JDT local, ne modifie pas Project-Controler)
       const nextPeriod: JdtStandbyPeriod = {
         id: `jc-${Date.now()}`,
         kind: 'jc',
@@ -513,10 +526,14 @@ export const JdtWorkspaceView: React.FC<JdtWorkspaceViewProps> = ({
         resumeDate: '',
         note: sbNote.trim() || 'Congés Entreprise',
       };
-      await onSaveDossierMeta(proj.id, {
-        ...baseMeta,
-        standbyPeriods: [...(baseMeta.standbyPeriods || []), nextPeriod],
-      });
+      await onSaveDossierMeta(
+        proj.id,
+        {
+          ...baseMeta,
+          standbyPeriods: [...(baseMeta.standbyPeriods || []), nextPeriod],
+        },
+        { skipCascade: true }
+      );
       const projEntries = jdtEntries.filter((j) => j.projectId === proj.id);
       const nextNum = projEntries.reduce((m, j) => Math.max(m, j.journalNum || 0), 0) + 1;
       await onCreateJdt({
@@ -557,34 +574,38 @@ export const JdtWorkspaceView: React.FC<JdtWorkspaceViewProps> = ({
   // Toggle archive/reopen chantier
   const toggleArchiveChantier = async (proj: Project, archive: boolean) => {
     const meta = pcDossiers.find((d) => d.projectId === proj.id);
-    await onSaveDossierMeta(proj.id, {
-      entrepriseNom: meta?.entrepriseNom || '',
-      entrepriseAdresse: meta?.entrepriseAdresse || '',
-      adresseChantier: meta?.adresseChantier || '',
-      preposeSurveillance: meta?.preposeSurveillance || controllerName,
-      horaireDebut: meta?.horaireDebut || '07:30',
-      horaireFin: meta?.horaireFin || '16:00',
-      osDate: meta?.osDate || proj.startDate || '',
-      baseDelai: meta?.baseDelai ?? 60,
-      uniteDelai: meta?.uniteDelai || 'JO',
-      dateMes: meta?.dateMes || '',
-      tvaRate: meta?.tvaRate ?? 21,
-      notesAdmin: meta?.notesAdmin || '',
-      references: meta?.references || '',
-      pseudo: meta?.pseudo || '',
-      mo: meta?.mo || 'I.N.A.S.E.P.',
-      auteur: meta?.auteur || 'I.N.A.S.E.P.',
-      controleur: meta?.controleur || controllerName,
-      jdtStatus: archive ? 'archived' : 'active',
-      standbySince: meta?.standbySince || '',
-      closedAt: archive ? today : '',
-      mesDuree: meta?.mesDuree ?? 0,
-      mesUnite: meta?.mesUnite || 'JO',
-      finCalendrier: meta?.finCalendrier || '',
-      compteurTroncons: meta?.compteurTroncons ?? 0,
-      ordreTroncons: meta?.ordreTroncons ?? 0,
-      standbyPeriods: meta?.standbyPeriods || [],
-    });
+    await onSaveDossierMeta(
+      proj.id,
+      {
+        entrepriseNom: meta?.entrepriseNom || '',
+        entrepriseAdresse: meta?.entrepriseAdresse || '',
+        adresseChantier: meta?.adresseChantier || '',
+        preposeSurveillance: meta?.preposeSurveillance || controllerName,
+        horaireDebut: meta?.horaireDebut || '07:30',
+        horaireFin: meta?.horaireFin || '16:00',
+        osDate: meta?.osDate || proj.startDate || '',
+        baseDelai: meta?.baseDelai ?? 60,
+        uniteDelai: meta?.uniteDelai || 'JO',
+        dateMes: meta?.dateMes || '',
+        tvaRate: meta?.tvaRate ?? 21,
+        notesAdmin: meta?.notesAdmin || '',
+        references: meta?.references || '',
+        pseudo: meta?.pseudo || '',
+        mo: meta?.mo || 'I.N.A.S.E.P.',
+        auteur: meta?.auteur || 'I.N.A.S.E.P.',
+        controleur: meta?.controleur || controllerName,
+        jdtStatus: archive ? 'archived' : 'active',
+        standbySince: meta?.standbySince || '',
+        closedAt: archive ? today : '',
+        mesDuree: meta?.mesDuree ?? 0,
+        mesUnite: meta?.mesUnite || 'JO',
+        finCalendrier: meta?.finCalendrier || '',
+        compteurTroncons: meta?.compteurTroncons ?? 0,
+        ordreTroncons: meta?.ordreTroncons ?? 0,
+        standbyPeriods: meta?.standbyPeriods || [],
+      },
+      { skipCascade: true }
+    );
   };
 
   // Dashboard computed list

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  CalendarOff,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -814,7 +815,15 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         }}
       >
         {isAllDay ? (
-          <CloudRain className="w-3 h-3 shrink-0" style={{ color }} />
+          ev.entryType === 'JC' ? (
+            /f[ée]ri[ée]|^jf\b/i.test(ev.title) ? (
+              <Flag className="w-3 h-3 shrink-0" style={{ color }} />
+            ) : (
+              <CalendarOff className="w-3 h-3 shrink-0" style={{ color }} />
+            )
+          ) : (
+            <CloudRain className="w-3 h-3 shrink-0" style={{ color }} />
+          )
         ) : (
           <span
             className="w-2 h-2 rounded-sm shrink-0"
@@ -1441,7 +1450,15 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                         }}
                       >
                         <div className="flex items-center gap-2">
-                          <CloudRain className="w-3.5 h-3.5 shrink-0" style={{ color }} />
+                          {ev.entryType === 'JC' ? (
+                            /f[ée]ri[ée]|^jf\b/i.test(ev.title) ? (
+                              <Flag className="w-3.5 h-3.5 shrink-0" style={{ color }} />
+                            ) : (
+                              <CalendarOff className="w-3.5 h-3.5 shrink-0" style={{ color }} />
+                            )
+                          ) : (
+                            <CloudRain className="w-3.5 h-3.5 shrink-0" style={{ color }} />
+                          )}
                           <span className="text-xs font-bold text-slate-900">
                             [{ev.entryType}] {ev.title}
                           </span>

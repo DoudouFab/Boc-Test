@@ -103,6 +103,49 @@ const SPECIAL_PRECEDENCE: Record<Exclude<JdtSpecialType, 'normal'>, number> = {
   statage: 4,
 };
 
+const PC_HEADER_MARKERS = [
+  '(Feuille de délai Project-Controler)',
+  '(Arrêt de chantier — Feuille de délai Project-Controler)',
+];
+
+export const isPriorityHeaderLine = (line: string): boolean => {
+  const trimmed = String(line || '').trim();
+  if (!trimmed) return false;
+  return PC_HEADER_MARKERS.some((marker) => trimmed.includes(marker));
+};
+
+export const stripPriorityHeaderLine = (existingText: string): string => {
+  const raw = String(existingText || '');
+  if (!raw.trim()) return '';
+  const lines = raw.split('\n');
+  if (isPriorityHeaderLine(lines[0])) {
+    return lines.slice(1).join('\n').replace(/^\n+/, '');
+  }
+  return raw;
+};
+
+export const prependPriorityHeaderLine = (
+  existingText: string,
+  priorityLine: string,
+  maxLen = 5000
+): string => {
+  const header = String(priorityLine || '').trim();
+  if (!header) return String(existingText || '').slice(0, maxLen);
+  const raw = String(existingText || '');
+  if (!raw.trim()) return header.slice(0, maxLen);
+
+  const lines = raw.split('\n');
+  if (isPriorityHeaderLine(lines[0])) {
+    const rest = lines.slice(1).join('\n').replace(/^\n+/, '');
+    const combined = rest ? `${header}\n${rest}` : header;
+    return combined.slice(0, maxLen);
+  }
+  if (lines.some((l) => l.trim() === header)) {
+    return raw.slice(0, maxLen);
+  }
+  return `${header}\n${raw}`.slice(0, maxLen);
+};
+
 export function computeProjectDelaySummary(
   project: Pick<Project, 'id' | 'code' | 'name' | 'commune' | 'startDate'>,
   meta: PcDossierMeta | undefined,
@@ -172,8 +215,25 @@ export function computeProjectDelaySummary(
 
       const entryType: 'Intempérie' | 'JC' =
         specialType === 'intemperie' ? 'Intempérie' : 'JC';
+      const normTxt = (s: string) =>
+        s
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toLowerCase()
+          .trim();
+      const normMotif = normTxt(motif);
+      const normLabel = normTxt(label);
+      const motifIsRedundant =
+        !motif ||
+        normMotif === normLabel ||
+        normMotif === 'conge entreprise' ||
+        normMotif === 'conge entreprise (jc)' ||
+        normMotif === 'conge entreprise (feuille de delai)' ||
+        normMotif === 'jour ferie' ||
+        normMotif === 'intemperie' ||
+        normMotif === 'intemperie (feuille de delai)';
       const calTitle = (
-        motif
+        !motifIsRedundant
           ? `${label} · ${motif}`
           : `${label} · ${project.commune}`
       ).slice(0, 200);
@@ -538,9 +598,33 @@ export async function reconcileProjectPriorityCascade(params: {
       horaireDebut: String(d.data().horaireDebut || ''),
       horaireFin: String(d.data().horaireFin || ''),
       prepose: String(d.data().prepose || ''),
+      ouvriersCount: Number(d.data().ouvriersCount) || 0,
+      materiel: String(d.data().materiel || ''),
+      materiaux: String(d.data().materiaux || ''),
+      essais: String(d.data().essais || ''),
+      decisions: String(d.data().decisions || ''),
+      visites: String(d.data().visites || ''),
       status: String(d.data().status || 'draft'),
       signedControleurHash: String(d.data().signedControleurHash || ''),
+      signedControleurEidVerified: Boolean(d.data().signedControleurEidVerified),
     }));
+
+  const hasUserJdtContent = (j: (typeof existingJdtForProject)[number]): boolean => {
+    const remainingTravaux = stripPriorityHeaderLine(j.travaux).trim();
+    return Boolean(
+      remainingTravaux ||
+        j.ouvriersCount > 0 ||
+        j.materiel.trim() ||
+        j.materiaux.trim() ||
+        j.essais.trim() ||
+        j.decisions.trim() ||
+        j.visites.trim() ||
+        j.status === 'completed' ||
+        j.status === 'signed' ||
+        j.signedControleurHash ||
+        j.signedControleurEidVerified
+    );
+  };
 
   let maxJournalNum = existingJdtForProject.reduce(
     (max, item) => Math.max(max, item.journalNum),
@@ -563,13 +647,15 @@ export async function reconcileProjectPriorityCascade(params: {
       !summary.priorityJdtDesired.has(j.date)
     ) {
       const ref = doc(db, 'controllers', uid, 'jdtEntries', j.id);
-      if (j.id.startsWith('pcjdt-')) {
+      if (j.id.startsWith('pcjdt-') && !hasUserJdtContent(j)) {
         deleteOps.push((b) => b.delete(ref));
       } else {
+        const cleanedTravaux = stripPriorityHeaderLine(j.travaux);
         updateOps.push((b) =>
           b.update(ref, {
             specialType: 'normal',
             prioritySource: 'manual',
+            ...(cleanedTravaux !== j.travaux ? { travaux: cleanedTravaux } : {}),
             updatedAt: serverTimestamp(),
           })
         );
@@ -592,27 +678,33 @@ export async function reconcileProjectPriorityCascade(params: {
     );
 
     if (matchesOnDate.length > 0) {
-      // Mettre à jour la fiche existante en priorité Feuille de Délai (sans créer de doublon)
+      // Ne JAMAIS écraser une page JDT existante : ajouter/actualiser uniquement 1 ligne en tête des activités
       const target =
         matchesOnDate.find((m) => m.id === canonicalId) ?? matchesOnDate[0];
       const ref = doc(db, 'controllers', uid, 'jdtEntries', target.id);
+      const nextTravaux = prependPriorityHeaderLine(
+        target.travaux,
+        desired.travauxText,
+        5000
+      );
+      const nextEvenements = target.evenements.trim()
+        ? target.evenements
+        : desired.evenementsText;
       const needsSync =
         target.prioritySource !== 'feuille-delai' ||
         target.specialType !== desired.specialType ||
-        target.travaux !== desired.travauxText ||
-        target.evenements !== desired.evenementsText;
+        nextTravaux !== target.travaux ||
+        nextEvenements !== target.evenements;
 
       if (needsSync) {
         updateOps.push((b) =>
           b.update(ref, {
             specialType: desired.specialType,
             prioritySource: 'feuille-delai',
-            travaux: desired.travauxText,
-            evenements: desired.evenementsText,
-            status:
-              target.status === 'signed' || target.signedControleurHash
-                ? 'signed'
-                : 'draft',
+            ...(nextTravaux !== target.travaux ? { travaux: nextTravaux } : {}),
+            ...(nextEvenements !== target.evenements
+              ? { evenements: nextEvenements }
+              : {}),
             updatedAt: serverTimestamp(),
           })
         );
@@ -688,7 +780,7 @@ export async function reconcileProjectPriorityCascade(params: {
     for (let i = 0; i < ops.length; i += chunkSize) {
       chunks.push(ops.slice(i, i + chunkSize));
     }
-    const waveSize = chunkSize <= 10 ? 6 : 1;
+    const waveSize = chunkSize <= 2 ? 8 : chunkSize <= 10 ? 6 : 1;
     for (let w = 0; w < chunks.length; w += waveSize) {
       await Promise.all(
         chunks.slice(w, w + waveSize).map(async (chunk) => {
@@ -717,14 +809,13 @@ export async function reconcileProjectPriorityCascade(params: {
   };
 
   if (deleteOps.length > 0) {
-    await runBatched(deleteOps, 400, `controllers/${uid}/priority-cascade-delete`);
+    await runBatched(deleteOps, 200, `controllers/${uid}/priority-cascade-delete`);
   }
   if (updateOps.length > 0) {
-    await runBatched(updateOps, 400, `controllers/${uid}/priority-cascade-update`);
+    await runBatched(updateOps, 1, `controllers/${uid}/priority-cascade-update`);
   }
   if (createOps.length > 0) {
-    // Chaque création appelle accessControl + controllerDocExists() + validProjectRef() (<= 4 lectures par doc, max 16 par lot)
-    await runBatched(createOps, 4, `controllers/${uid}/priority-cascade-create`);
+    await runBatched(createOps, 1, `controllers/${uid}/priority-cascade-create`);
   }
 
   return {

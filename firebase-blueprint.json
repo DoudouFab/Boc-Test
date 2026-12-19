@@ -417,7 +417,14 @@
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["ownerUid", "projectId", "date", "journalNum", "specialType", "prioritySource", "status", "createdAt", "updatedAt"]
+      "required": [
+        "ownerUid", "projectId", "date", "periodEnd", "journalNum",
+        "horaireDebut", "horaireFin", "prepose", "tempMatin", "tempApresMidi",
+        "meteo", "specialType", "prioritySource", "ouvriersCount", "ouvriersSummary",
+        "travaux", "materiel", "materiaux", "essais", "evenements",
+        "decisions", "visites", "status", "sigEntrepreneur", "sigSurveillant",
+        "createdAt", "updatedAt"
+      ]
     }
   },
   "firestore": {

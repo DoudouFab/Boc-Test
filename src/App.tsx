@@ -106,6 +106,7 @@ import {
 } from './utils/walloonHolidays';
 import {
   computeProjectDelaySummary,
+  prependPriorityHeaderLine,
   reconcileProjectPriorityCascade,
   sanitizeFirestoreId,
 } from './utils/unifiedSync';
@@ -387,6 +388,7 @@ const commitSplitBatchActions = async (
   opts?: {
     continueOnSingleError?: boolean;
     label?: string;
+    updateChunkSize?: number;
     createChunkSize?: number;
     onFailedId?: (id: string) => void;
     onPermissionDeniedDiag?: (id: string) => Promise<unknown>;
@@ -499,11 +501,14 @@ const commitSplitBatchActions = async (
     }
   };
 
-  if (preDeleteOps.length > 0) await runBatchList(preDeleteOps, 8, 2);
-  if (updateOps.length > 0) await runBatchList(updateOps, 8, 2);
+  if (preDeleteOps.length > 0) await runBatchList(preDeleteOps, 100, 1);
+  if (updateOps.length > 0) {
+    const uSize = Math.max(1, opts?.updateChunkSize ?? 1);
+    await runBatchList(updateOps, uSize, uSize === 1 ? 8 : 2);
+  }
   if (createOps.length > 0) {
-    const cSize = Math.max(1, opts?.createChunkSize ?? 6);
-    await runBatchList(createOps, cSize, cSize === 1 ? 5 : 1);
+    const cSize = Math.max(1, opts?.createChunkSize ?? 1);
+    await runBatchList(createOps, cSize, cSize === 1 ? 8 : 2);
   }
   return failedSingles;
 };
@@ -1693,16 +1698,17 @@ export default function App() {
     }
     if (toFix.length === 0) return;
     void (async () => {
-      for (let i = 0; i < toFix.length; i += 400) {
-        const batch = writeBatch(db);
-        toFix.slice(i, i + 400).forEach((j) => {
-          batch.update(doc(db, 'controllers', uid, 'jdtEntries', j.id), {
-            status: 'draft',
-            updatedAt: serverTimestamp(),
-          });
-        });
+      for (let i = 0; i < toFix.length; i += 8) {
+        const wave = toFix.slice(i, i + 8);
         try {
-          await batch.commit();
+          await Promise.all(
+            wave.map((j) =>
+              updateDoc(doc(db, 'controllers', uid, 'jdtEntries', j.id), {
+                status: 'draft',
+                updatedAt: serverTimestamp(),
+              })
+            )
+          );
         } catch (err) {
           handleFirestoreError(
             err,
@@ -3379,7 +3385,9 @@ export default function App() {
         ouvriersSummary: sliceCodepoints(entry.ouvriersSummary, 1000),
         ...(cleanOuvriers.length > 0 ? { ouvriersList: cleanOuvriers } : {}),
         travaux: sliceCodepoints(
-          priorityTarget ? priorityTarget.travauxText : entry.travaux,
+          priorityTarget
+            ? prependPriorityHeaderLine(entry.travaux, priorityTarget.travauxText, 5000)
+            : entry.travaux,
           5000
         ),
         materiel: sliceCodepoints(entry.materiel, 2000),
@@ -3601,7 +3609,14 @@ export default function App() {
             }
           : {}),
         ...(patch.travaux !== undefined
-          ? { travaux: sliceCodepoints(patch.travaux, 5000) }
+          ? {
+              travaux: sliceCodepoints(
+                priorityTarget
+                  ? prependPriorityHeaderLine(patch.travaux, priorityTarget.travauxText, 5000)
+                  : patch.travaux,
+                5000
+              ),
+            }
           : {}),
         ...(patch.materiel !== undefined
           ? { materiel: sliceCodepoints(patch.materiel, 2000) }
@@ -3779,7 +3794,7 @@ export default function App() {
     const baseTs = Date.now();
     const path = `controllers/${uid}/calendarEntries`;
     try {
-      const CHUNK = 400;
+      const CHUNK = 4;
       for (let i = 0; i < uniqueDates.length; i += CHUNK) {
         const batch = writeBatch(db);
         const slice = uniqueDates.slice(i, i + CHUNK);
@@ -5584,21 +5599,51 @@ export default function App() {
           const kindRaw = safeStr(rawKind)
             .normalize('NFD')
             .replace(/[\u0300-\u036f]/g, '')
-            .toLowerCase();
+            .toLowerCase()
+            .trim();
           let evKind: PcDelayEventKind | null = null;
-          if (kindRaw === 'intemperie' || kindRaw === 'i') {
+          if (
+            kindRaw === 'intemperie' ||
+            kindRaw === 'intemperies' ||
+            kindRaw === 'int' ||
+            kindRaw === 'i'
+          ) {
             evKind = 'intemperie';
           } else if (
             kindRaw === 'conge' ||
+            kindRaw === 'conges' ||
+            kindRaw === 'conge_entreprise' ||
+            kindRaw === 'conge entreprise' ||
             kindRaw === 'jc' ||
+            kindRaw === 'j.c.' ||
+            kindRaw === 'j_c' ||
             kindRaw === 'jour_chome' ||
+            kindRaw === 'jour chome' ||
+            kindRaw === 'chome' ||
             kindRaw === 'repos' ||
             kindRaw === 'c'
           ) {
             evKind = 'conge';
-          } else if (kindRaw === 'ferie' || kindRaw === 'f') {
+          } else if (
+            kindRaw === 'ferie' ||
+            kindRaw === 'feries' ||
+            kindRaw === 'jf' ||
+            kindRaw === 'j.f.' ||
+            kindRaw === 'j_f' ||
+            kindRaw === 'jour_ferie' ||
+            kindRaw === 'jour ferie' ||
+            kindRaw === 'fete' ||
+            kindRaw === 'f'
+          ) {
             evKind = 'ferie';
-          } else if (kindRaw === 'statage' || kindRaw === 'arret' || kindRaw === 's') {
+          } else if (
+            kindRaw === 'statage' ||
+            kindRaw === 'arret' ||
+            kindRaw === 'arrets' ||
+            kindRaw === 'chantier_state' ||
+            kindRaw === 'chantier state' ||
+            kindRaw === 's'
+          ) {
             evKind = 'arret';
           }
           if (!evKind) continue;
@@ -5899,11 +5944,30 @@ export default function App() {
           (p) => p.id === ev.projectId || p.code === ev.code
         );
         const targetProjId = matchedProj?.id ?? 'general';
-        const entryType: 'Intempérie' | 'JC' = ev.type === 'JC' ? 'JC' : 'Intempérie';
+        const rawEvType = safeStr(ev.type)
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toLowerCase();
+        const isJcOrJf =
+          rawEvType === 'jc' ||
+          rawEvType === 'jf' ||
+          rawEvType === 'conge' ||
+          rawEvType === 'conges' ||
+          rawEvType === 'ferie' ||
+          rawEvType === 'feries' ||
+          rawEvType === 'jour ferie' ||
+          rawEvType === 'jour_ferie' ||
+          rawEvType === 'jour chome' ||
+          rawEvType === 'jour_chome' ||
+          rawEvType === 'statage' ||
+          rawEvType === 'arret';
+        const entryType: 'Intempérie' | 'JC' = isJcOrJf ? 'JC' : 'Intempérie';
         const title = (
           ev.title ||
           ev.motif ||
-          'Intempérie Project-Controler'
+          (entryType === 'JC'
+            ? 'Jour chômé / férié Project-Controler'
+            : 'Intempérie Project-Controler')
         ).slice(0, 200);
         const canonicalId = `pc-${targetProjId}-${normDate}`.slice(0, 128);
 
@@ -6161,8 +6225,8 @@ export default function App() {
         ? bundle.measurements
         : [];
       const usedArchiveMeasIds = new Set<string>();
-      for (let i = 0; i < measurements.length; i += 250) {
-        const chunk = measurements.slice(i, i + 250);
+      for (let i = 0; i < measurements.length; i += 2) {
+        const chunk = measurements.slice(i, i + 2);
         const batch = writeBatch(db);
         for (let k = 0; k < chunk.length; k++) {
           const m = chunk[k];
@@ -6207,8 +6271,8 @@ export default function App() {
         ? bundle.jdtEntries
         : [];
       const usedArchiveJdtIds = new Set<string>();
-      for (let i = 0; i < archivedJdts.length; i += 200) {
-        const chunk = archivedJdts.slice(i, i + 200);
+      for (let i = 0; i < archivedJdts.length; i += 1) {
+        const chunk = archivedJdts.slice(i, i + 1);
         const batch = writeBatch(db);
         for (let k = 0; k < chunk.length; k++) {
           const j = chunk[k];
@@ -6588,9 +6652,9 @@ export default function App() {
 
       type BatchAction = (batch: ReturnType<typeof writeBatch>) => void;
       const runBatched = async (actions: BatchAction[]) => {
-        for (let i = 0; i < actions.length; i += 400) {
+        for (let i = 0; i < actions.length; i += 2) {
           const batch = writeBatch(db);
-          actions.slice(i, i + 400).forEach((fn) => fn(batch));
+          actions.slice(i, i + 2).forEach((fn) => fn(batch));
           await batch.commit();
         }
       };

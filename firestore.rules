@@ -155,18 +155,8 @@ service cloud.firestore {
       return arr is list
         && arr.size() <= 12
         && (arr.size() == 0 || (
-          (arr.size() < 1 || (arr[0] is string && arr[0].size() <= 60))
-          && (arr.size() < 2 || (arr[1] is string && arr[1].size() <= 60))
-          && (arr.size() < 3 || (arr[2] is string && arr[2].size() <= 60))
-          && (arr.size() < 4 || (arr[3] is string && arr[3].size() <= 60))
-          && (arr.size() < 5 || (arr[4] is string && arr[4].size() <= 60))
-          && (arr.size() < 6 || (arr[5] is string && arr[5].size() <= 60))
-          && (arr.size() < 7 || (arr[6] is string && arr[6].size() <= 60))
-          && (arr.size() < 8 || (arr[7] is string && arr[7].size() <= 60))
-          && (arr.size() < 9 || (arr[8] is string && arr[8].size() <= 60))
-          && (arr.size() < 10 || (arr[9] is string && arr[9].size() <= 60))
-          && (arr.size() < 11 || (arr[10] is string && arr[10].size() <= 60))
-          && (arr.size() < 12 || (arr[11] is string && arr[11].size() <= 60))
+          arr[0] is string && arr[0].size() <= 60
+          && (arr.size() < 2 || (arr[arr.size() - 1] is string && arr[arr.size() - 1].size() <= 60))
         ));
     }
 
@@ -183,21 +173,8 @@ service cloud.firestore {
       return arr is list
         && arr.size() <= 15
         && (arr.size() == 0 || (
-          (arr.size() < 1 || isValidOuvrierRow(arr[0]))
-          && (arr.size() < 2 || isValidOuvrierRow(arr[1]))
-          && (arr.size() < 3 || isValidOuvrierRow(arr[2]))
-          && (arr.size() < 4 || isValidOuvrierRow(arr[3]))
-          && (arr.size() < 5 || isValidOuvrierRow(arr[4]))
-          && (arr.size() < 6 || isValidOuvrierRow(arr[5]))
-          && (arr.size() < 7 || isValidOuvrierRow(arr[6]))
-          && (arr.size() < 8 || isValidOuvrierRow(arr[7]))
-          && (arr.size() < 9 || isValidOuvrierRow(arr[8]))
-          && (arr.size() < 10 || isValidOuvrierRow(arr[9]))
-          && (arr.size() < 11 || isValidOuvrierRow(arr[10]))
-          && (arr.size() < 12 || isValidOuvrierRow(arr[11]))
-          && (arr.size() < 13 || isValidOuvrierRow(arr[12]))
-          && (arr.size() < 14 || isValidOuvrierRow(arr[13]))
-          && (arr.size() < 15 || isValidOuvrierRow(arr[14]))
+          isValidOuvrierRow(arr[0])
+          && (arr.size() < 2 || isValidOuvrierRow(arr[arr.size() - 1]))
         ));
     }
 
@@ -630,8 +607,12 @@ service cloud.firestore {
 
     function isValidJdtEntryCore(data, controllerId) {
       return data.keys().hasAll([
-          'ownerUid', 'projectId', 'date', 'journalNum', 'specialType',
-          'prioritySource', 'status', 'createdAt', 'updatedAt'
+          'ownerUid', 'projectId', 'date', 'periodEnd', 'journalNum',
+          'horaireDebut', 'horaireFin', 'prepose', 'tempMatin', 'tempApresMidi',
+          'meteo', 'specialType', 'prioritySource', 'ouvriersCount', 'ouvriersSummary',
+          'travaux', 'materiel', 'materiaux', 'essais', 'evenements',
+          'decisions', 'visites', 'status', 'sigEntrepreneur', 'sigSurveillant',
+          'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
           'ownerUid', 'projectId', 'date', 'periodStart', 'periodEnd', 'journalNum',
@@ -652,11 +633,11 @@ service cloud.firestore {
           'signedLecteurCertValidTo',
           'createdAt', 'updatedAt'
         ])
-        && data.ownerUid is string && data.ownerUid == controllerId && data.ownerUid == request.auth.uid
+        && data.ownerUid == controllerId && data.ownerUid == request.auth.uid
         && isSafeDocRefId(data.projectId)
         && isValidDateStr(data.date)
         && (!('periodStart' in data) || isValidOptionalDateStr(data.periodStart))
-        && (!('periodEnd' in data) || isValidOptionalDateStr(data.periodEnd))
+        && isValidOptionalDateStr(data.periodEnd)
         && data.journalNum is number && data.journalNum >= 0 && data.journalNum <= 100000
         && data.specialType in ['normal', 'intemperie', 'conge', 'statage', 'ferie']
         && data.prioritySource in ['manual', 'feuille-delai']
@@ -666,32 +647,32 @@ service cloud.firestore {
     }
 
     function isValidJdtEntryContenu(data) {
-      return (!('horaireDebut' in data) || isValidTimeStr(data.horaireDebut))
-        && (!('horaireFin' in data) || isValidTimeStr(data.horaireFin))
-        && (!('prepose' in data) || (data.prepose is string && data.prepose.size() <= 120))
-        && (!('tempMatin' in data) || (data.tempMatin is string && data.tempMatin.size() <= 20))
-        && (!('tempApresMidi' in data) || (data.tempApresMidi is string && data.tempApresMidi.size() <= 20))
-        && (!('meteo' in data) || (data.meteo is string && data.meteo.size() <= 200))
+      return isValidTimeStr(data.horaireDebut)
+        && isValidTimeStr(data.horaireFin)
+        && data.prepose is string && data.prepose.size() <= 120
+        && data.tempMatin is string && data.tempMatin.size() <= 20
+        && data.tempApresMidi is string && data.tempApresMidi.size() <= 20
+        && data.meteo is string && data.meteo.size() <= 200
         && (!('etatAtmo' in data) || isValidEtatAtmo(data.etatAtmo))
-        && (!('ouvriersCount' in data) || (data.ouvriersCount is number && data.ouvriersCount >= 0 && data.ouvriersCount <= 5000))
-        && (!('ouvriersSummary' in data) || (data.ouvriersSummary is string && data.ouvriersSummary.size() <= 1000))
+        && data.ouvriersCount is number && data.ouvriersCount >= 0 && data.ouvriersCount <= 5000
+        && data.ouvriersSummary is string && data.ouvriersSummary.size() <= 1000
         && (!('ouvriersList' in data) || isValidOuvriersList(data.ouvriersList))
-        && (!('travaux' in data) || (data.travaux is string && data.travaux.size() <= 5000))
-        && (!('materiel' in data) || (data.materiel is string && data.materiel.size() <= 2000))
-        && (!('materiaux' in data) || (data.materiaux is string && data.materiaux.size() <= 2000))
-        && (!('essais' in data) || (data.essais is string && data.essais.size() <= 2000))
-        && (!('evenements' in data) || (data.evenements is string && data.evenements.size() <= 2000))
-        && (!('decisions' in data) || (data.decisions is string && data.decisions.size() <= 2000))
-        && (!('visites' in data) || (data.visites is string && data.visites.size() <= 1000))
-        && (!('sigEntrepreneur' in data) || (data.sigEntrepreneur is string && data.sigEntrepreneur.size() <= 120))
-        && (!('sigSurveillant' in data) || (data.sigSurveillant is string && data.sigSurveillant.size() <= 120));
+        && data.travaux is string && data.travaux.size() <= 5000
+        && data.materiel is string && data.materiel.size() <= 2000
+        && data.materiaux is string && data.materiaux.size() <= 2000
+        && data.essais is string && data.essais.size() <= 2000
+        && data.evenements is string && data.evenements.size() <= 2000
+        && data.decisions is string && data.decisions.size() <= 2000
+        && data.visites is string && data.visites.size() <= 1000
+        && data.sigEntrepreneur is string && data.sigEntrepreneur.size() <= 120
+        && data.sigSurveillant is string && data.sigSurveillant.size() <= 120;
     }
 
     function isValidJdtEntrySigControleur(data) {
       return (!('signedControleurAt' in data) || (data.signedControleurAt is string && data.signedControleurAt.size() <= 40))
         && (!('signedControleurName' in data) || (data.signedControleurName is string && data.signedControleurName.size() <= 120))
         && (!('signedControleurHash' in data) || (data.signedControleurHash is string && data.signedControleurHash.size() <= 128))
-        && (!('signedControleurMethod' in data) || (data.signedControleurMethod is string && data.signedControleurMethod in ['', 'internal-sha256', 'eid-pdf']))
+        && (!('signedControleurMethod' in data) || data.signedControleurMethod in ['', 'internal-sha256', 'eid-pdf'])
         && (!('signedControleurEidVerified' in data) || data.signedControleurEidVerified is bool)
         && (!('signedControleurCertSubject' in data) || (data.signedControleurCertSubject is string && data.signedControleurCertSubject.size() <= 160))
         && (!('signedControleurCertIssuer' in data) || (data.signedControleurCertIssuer is string && data.signedControleurCertIssuer.size() <= 160))
@@ -705,7 +686,7 @@ service cloud.firestore {
       return (!('signedLecteurAt' in data) || (data.signedLecteurAt is string && data.signedLecteurAt.size() <= 40))
         && (!('signedLecteurName' in data) || (data.signedLecteurName is string && data.signedLecteurName.size() <= 120))
         && (!('signedLecteurHash' in data) || (data.signedLecteurHash is string && data.signedLecteurHash.size() <= 128))
-        && (!('signedLecteurMethod' in data) || (data.signedLecteurMethod is string && data.signedLecteurMethod in ['', 'internal-sha256', 'eid-pdf']))
+        && (!('signedLecteurMethod' in data) || data.signedLecteurMethod in ['', 'internal-sha256', 'eid-pdf'])
         && (!('signedLecteurEidVerified' in data) || data.signedLecteurEidVerified is bool)
         && (!('signedLecteurCertSubject' in data) || (data.signedLecteurCertSubject is string && data.signedLecteurCertSubject.size() <= 160))
         && (!('signedLecteurCertIssuer' in data) || (data.signedLecteurCertIssuer is string && data.signedLecteurCertIssuer.size() <= 160))
